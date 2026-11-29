@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from media_stack.probe import (
     aac_layout_unknown, already_normalized, already_processed, audio_stream_duration,
     closed_caption_video_indices, duration_shortfall, file_key, keyframe_count, parse_duration,
-    primary_audio_stream, probe, probe_duration, real_video_streams,
+    primary_audio_stream, probe, probe_duration, real_video_streams, stream_duration,
 )
 
 
@@ -247,6 +247,116 @@ def test_duration_shortfall_fails_when_only_the_output_duration_is_unreadable(ou
 def test_duration_shortfall_fails_when_a_file_cannot_be_probed_at_all(src_info, out_info, who):
     reason = duration_shortfall(src_info, out_info, lambda m: None)
     assert reason == f"{who} could not be probed"
+
+
+# --- stream_duration and the audio check inside duration_shortfall: a container duration comes
+# --- from the longest stream (the video), so an audio track cut short must be caught separately ---
+
+@pytest.mark.parametrize("stream, expected", [
+    ({"duration": "7436.19"}, 7436.19),
+    ({"duration": "N/A", "tags": {"DURATION": "02:03:56.193000000"}}, 7436.193),
+    ({"tags": {"DURATION-eng": "00:23:41.5"}}, 1421.5),
+    ({"tags": {"DURATION": "100:00:00"}}, 360000.0),
+    ({"duration": "100.0", "tags": {"DURATION": "00:00:50"}}, 50.0),   # the tag wins over the field
+    ({"duration": "100.0", "tags": {"DURATION": "garbage"}}, 100.0),
+], ids=["field", "tag", "tag-with-language", "three-digit-hours", "tag-beats-field",
+        "field-when-tag-unusable"])
+def test_stream_duration_reads_the_matroska_tag_then_the_field(stream, expected):
+    assert stream_duration(stream) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("stream", [
+    {}, {"duration": "N/A"}, {"duration": "0"}, {"tags": None}, {"tags": []},
+    {"tags": {"DURATION": "garbage"}}, {"tags": {"DURATION": "00:00:00.000000000"}},
+    {"tags": {"DURATION": 5}}, {"tags": {"BPS": "00:10:00"}}, {"tags": {"DURATION": "9" * 5000 + ":00:00"}},
+], ids=["empty", "n-a", "zero", "tags-none", "tags-list", "garbage", "zero-tag", "non-string",
+        "other-tag", "huge-hours"])
+def test_stream_duration_is_none_for_missing_or_garbage_values(stream):
+    assert stream_duration(stream) is None
+
+
+def _media(container, *audio):
+    """probe()-shaped dict: a video stream plus audio streams given as duration seconds (None: unknown)."""
+    streams = [{"index": 0, "codec_type": "video"}]
+    for i, d in enumerate(audio, start=1):
+        s = {"index": i, "codec_type": "audio"}
+        if d is not None:
+            s["duration"] = str(d)
+        streams.append(s)
+    return {"format": {"duration": str(container)}, "streams": streams}
+
+
+def test_duration_shortfall_rejects_an_audio_track_cut_short_of_the_video():
+    logged = []
+    reason = duration_shortfall(_media(7000, 7000), _media(7000, 6700), logged.append)
+    assert reason == ("audio stream 1 ends at 6700.0s but the file runs 7000.0s, "
+                      "and no source audio track was that short")
+    assert logged == []
+
+
+def test_duration_shortfall_reads_audio_durations_from_matroska_tags():
+    def tagged(container, tag):
+        info = _media(container, None)
+        info["streams"][1]["tags"] = {"DURATION-eng": tag}
+        return info
+
+    reason = duration_shortfall(tagged(7000, "01:56:40.0"), tagged(7000, "01:51:40.0"), lambda m: None)
+    assert reason is not None and "audio stream 1 ends at 6700.0s" in reason
+
+
+def test_duration_shortfall_accepts_a_source_track_that_was_already_short():
+    assert duration_shortfall(_media(7000, 6400), _media(7000, 6400), lambda m: None) is None
+
+
+def test_duration_shortfall_accepts_a_short_track_matching_a_short_source_track_beside_a_full_one():
+    src = _media(7000, 7000, 6400)       # main audio is full, commentary was already short
+    out = _media(7000, 6400, 7000)       # output reorders the tracks
+    assert duration_shortfall(src, out, lambda m: None) is None
+
+
+def test_duration_shortfall_rejects_a_short_track_when_the_source_only_had_full_ones():
+    assert duration_shortfall(_media(7000, 7000, 7000), _media(7000, 7000, 6400), lambda m: None) is not None
+
+
+def test_duration_shortfall_rejects_a_cut_track_that_a_differently_short_source_track_would_excuse():
+    # 6400 s is short, but not within the 70 s slack of the cut 6700 s track
+    assert duration_shortfall(_media(7000, 7000, 6400), _media(7000, 6700, 6400), lambda m: None) is not None
+
+
+def test_duration_shortfall_does_not_let_the_container_and_audio_checks_spend_the_slack_twice():
+    # 100 s source; output container 1.5 s short (allowed), its audio 3 s short of the source runtime
+    assert duration_shortfall(_media(100, 100), _media(98.5, 97), lambda m: None) is not None
+
+
+def test_stream_duration_prefers_the_bare_tag_over_a_stale_language_tag():
+    assert stream_duration({"tags": {"DURATION-eng": "00:00:03", "DURATION": "00:00:12"}}) == 12.0
+
+
+def test_duration_shortfall_accepts_an_audio_track_within_slack_of_the_container_end():
+    # slack is max(2 s, 1% of 7000 s) = 70 s
+    assert duration_shortfall(_media(7000, 7000), _media(7000, 6931), lambda m: None) is None
+    assert duration_shortfall(_media(7000, 7000), _media(7000, 6929), lambda m: None) is not None
+
+
+def test_duration_shortfall_skips_the_audio_check_when_source_audio_durations_are_unknown():
+    logged = []
+    assert duration_shortfall(_media(7000, None), _media(7000, 5000), logged.append) is None
+    assert logged == ["audio duration check SKIPPED: source audio durations unknown"]
+
+
+def test_duration_shortfall_passes_silently_for_a_source_without_audio():
+    logged = []
+    assert duration_shortfall(_media(7000), _media(7000, 5000), logged.append) is None
+    assert logged == []
+
+
+def test_duration_shortfall_ignores_output_audio_tracks_with_unknown_duration():
+    assert duration_shortfall(_media(7000, 7000), _media(7000, None), lambda m: None) is None
+
+
+def test_duration_shortfall_reports_the_container_shortfall_before_the_audio_check():
+    reason = duration_shortfall(_media(7000, 7000), _media(5000, 4000), lambda m: None)
+    assert reason is not None and reason.startswith("output is 5000.0s")
 
 
 # --- closed_caption_video_indices: ffprobe 4.4's JSON `closed_captions` reads 0 on files that

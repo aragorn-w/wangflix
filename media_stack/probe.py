@@ -98,13 +98,49 @@ def parse_duration(value: object) -> float | None:
     return d if math.isfinite(d) and d > 0 else None
 
 
+# Matroska statistics tag value, e.g. `02:03:56.193000000` (hours may have more than 2 digits).
+_TAG_DURATION = re.compile(r"^(\d{1,5}):(\d{1,2}):(\d{1,2}(?:\.\d+)?)$")
+
+
+def stream_duration(stream: dict) -> float | None:
+    """Finite seconds > 0 for one stream: its Matroska statistics tag (`DURATION` or
+    `DURATION-<lang>`, written by the muxer from the packets), else its `duration` field;
+    None when neither is usable. The tag wins because ffprobe can fill an MKV stream's field
+    with the container runtime, which would hide a cut-short track."""
+    tags = stream.get("tags")
+    if not isinstance(tags, dict):
+        tags = {}
+    keys = [k for k in tags if isinstance(k, str) and k.upper().split("-")[0] == "DURATION"]
+    keys.sort(key=lambda k: k.upper() != "DURATION")  # a bare tag beats a stale DURATION-<lang>
+    for key in keys:
+        value = tags[key]
+        m = _TAG_DURATION.match(value.strip()) if isinstance(value, str) else None
+        if m:
+            d = parse_duration(int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]))
+            if d is not None:
+                return d
+    return parse_duration(stream.get("duration"))
+
+
+def _audio_durations(info: dict) -> list[tuple[object, float | None]]:
+    """(stream index, `stream_duration`) of every audio stream in a `probe()` result."""
+    streams = info.get("streams")
+    if not isinstance(streams, list):
+        return []
+    return [(s.get("index"), stream_duration(s))
+            for s in streams if isinstance(s, dict) and s.get("codec_type") == "audio"]
+
+
 def duration_shortfall(
     src_info: dict | None, out_info: dict | None, log: Callable[[str], None],
 ) -> str | None:
     """Why `out_info` may not replace `src_info` (both `probe()` results), else None: either
     file unprobeable, or the output's container duration shorter than the source's by more than
     the config slack (a remux that stopped early once replaced full episodes). A readable source
-    with an unknown or zero duration skips the check (logged); an output with none fails it."""
+    with an unknown or zero duration skips the check (logged); an output with none fails it.
+    Then an audio check: an output audio track that ends early relative to the output's own
+    runtime fails unless some source audio track was already that short, within the slack (stream mapping is not
+    positional, so tracks are not paired); unknown stream durations are ignored."""
     if src_info is None:
         return "source could not be probed"
     if out_info is None:
@@ -119,6 +155,16 @@ def duration_shortfall(
     slack = max(OUTPUT_DURATION_SLACK_S, OUTPUT_DURATION_SLACK_FRAC * src)
     if out < src - slack:
         return f"output is {out:.1f}s, source {src:.1f}s (over {slack:.1f}s shorter)"
+    src_tracks = _audio_durations(src_info)
+    src_audio = [d for _, d in src_tracks if d is not None]
+    if not src_audio:
+        if src_tracks:  # a source with no audio at all has nothing to compare, silently
+            log("audio duration check SKIPPED: source audio durations unknown")
+        return None
+    for idx, d in _audio_durations(out_info):
+        if d is not None and d < max(src, out) - slack and not any(abs(s - d) <= slack for s in src_audio):
+            return (f"audio stream {idx} ends at {d:.1f}s but the file runs {out:.1f}s, "
+                    "and no source audio track was that short")
     return None
 
 
