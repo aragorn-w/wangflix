@@ -169,7 +169,7 @@ def _run_collision(tmp_path, monkeypatch, *, stem, embedded=(), sidecars=(), for
         _remember(p)  # a candidate, as first created
         return lines_by_text[text]
 
-    def _sync(video, srt_in, srt_out):
+    def _sync(video, srt_in, srt_out, log=None):
         run.sync_calls.append((Path(srt_in), Path(srt_out), Path(srt_in).read_text()))
         for p, text in run.created.items():
             if p != Path(srt_in) and p.exists() and p.read_text() != text:

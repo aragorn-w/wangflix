@@ -11,6 +11,7 @@ import codecs
 import re
 import subprocess
 from pathlib import Path
+from typing import Callable
 
 from media_stack.config import (
     ASS_CODECS, ASS_OVERRIDE_RE, ENG_SIDECAR_SUFFIXES, HTML_FONT_RE, HTML_OTHER_RE,
@@ -162,16 +163,30 @@ def decode_subtitle_text(data: bytes) -> str | None:
     return text
 
 
-def run_ffsubsync(video: Path, srt_in: Path, srt_out: Path) -> bool:
-    """Align `srt_in` to `video` audio via ffsubsync."""
+def run_ffsubsync(video: Path, srt_in: Path, srt_out: Path, *,
+                  log: Callable[[str], None] | None = None) -> bool:
+    """Align `srt_in` to `video` audio via ffsubsync. On failure `log` (if given) gets ONE line
+    with the reason; the return value is the same either way."""
+    reason = None
     try:
         r = subprocess.run(
             ["ffsubsync", str(video), "-i", str(srt_in), "-o", str(srt_out)],
             capture_output=True, text=True, timeout=600,
         )
-        return r.returncode == 0 and srt_out.exists() and srt_out.stat().st_size > 0
-    except Exception:
-        return False
+        if r.returncode != 0:
+            lines = [ln.strip() for ln in (r.stderr or "").splitlines() if ln.strip()]
+            reason = f"ffsubsync failed: rc={r.returncode}: {lines[-1][:200] if lines else '(no stderr)'}"
+        elif not (srt_out.exists() and srt_out.stat().st_size > 0):
+            reason = "ffsubsync output missing/empty"
+    except subprocess.TimeoutExpired:
+        reason = "ffsubsync timed out after 600s"
+    except Exception as exc:
+        reason = f"ffsubsync failed: {type(exc).__name__}: {exc}"
+    if reason is None:
+        return True
+    if log is not None:
+        log(reason)
+    return False
 
 
 _SENT_BOUNDARY_RE = re.compile(r"(^|[.!?…]\s+|[.!?…]['\"”’]\s+)([a-z])")

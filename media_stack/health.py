@@ -520,6 +520,24 @@ class HealthCheck:
             self.ok(f"outcome:subs no failed syncs among files still present "
                     f"({synced} synced, {unknown} no recorded result, {historical} historical)")
 
+    def probe_unnormalized_audio(self) -> None:
+        """Files still present whose inline audio normalization failed (`normalized: False`).
+        An entry with no `normalized` key is unknown, not a failure. A missing or malformed
+        state file is reported by `probe_unsynced_subs`, so this stays quiet then.
+        """
+        raw = state.load_state(paths.VAR_STATE / "consolidate-subs.state.json")
+        if not isinstance(raw, dict) or not raw:
+            return
+        pending = sum(1 for path_str, v in raw.items()
+                      if isinstance(v, dict) and v.get("normalized") is False
+                      and Path(path_str).exists())
+        if pending:
+            self.warn(f"outcome:audio unnormalized={pending}",
+                      "audio normalize failed and the file is not loudness-normalized; the "
+                      "05:00 consolidate scan retries these when nothing is playing")
+        else:
+            self.ok("outcome:audio no failed audio normalizations among files still present")
+
     def probe_bazarr_api(self, bazarr_url: str) -> None:
         try:
             self.bazarr_key = apikey_from_container() or ""
@@ -726,6 +744,7 @@ class HealthCheck:
         self.probe_qbit_missing_files(paths.QBIT_URL)
         self.probe_forwarded_port(paths.QBIT_URL)
         self.probe_unsynced_subs()
+        self.probe_unnormalized_audio()
         self.probe_bazarr_profiles(paths.BAZARR_URL)
         self.probe_ufw()
         self.probe_perimeter()

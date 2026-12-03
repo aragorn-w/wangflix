@@ -13,7 +13,9 @@ from contextlib import nullcontext
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from media_stack.paths import VAR_LOG, ensure_var_dirs  # noqa: E402
+from media_stack.paths import (  # noqa: E402
+    MEDIA_LAN_IP, MEDIA_STACK_ROOT, VAR_LOG, ensure_var_dirs, load_env_file,
+)
 ensure_var_dirs()
 from media_stack.probe import (  # noqa: E402
     ffprobe_strict as ffprobe, aac_layout_unknown, already_normalized,
@@ -27,6 +29,9 @@ from media_stack.loudness import (  # noqa: E402
 from media_stack.mux import mkvmerge_remux_simple as mkvmerge_remux  # noqa: E402
 from media_stack.tags import set_normalized_tag  # noqa: E402
 from media_stack.locking import acquire_file_lock  # noqa: E402
+from media_stack.fileid import Identity, file_identity  # noqa: E402
+from media_stack.clients.jellyfin import JellyfinClient  # noqa: E402
+from media_stack.playback import is_playing_or_unknown  # noqa: E402
 
 LOG_FILE = VAR_LOG / "normalize-audio.log"
 PIPELINE_VERSION = 1
@@ -141,6 +146,39 @@ def _replace_and_tag(src: Path, remux_out: Path, final_path: Path,
         return True
 
 
+# (client, API key), built on the first swap that needs it: dry runs, skips and the in-place
+# tag edit never ask Jellyfin.
+_jellyfin: tuple[JellyfinClient, str] | None = None
+
+
+def _playback_busy() -> bool:
+    """Fail closed: True while something plays, when Jellyfin's status is unknown (any error)
+    and when no API key is configured."""
+    global _jellyfin
+    try:
+        if _jellyfin is None:
+            env = {**load_env_file(MEDIA_STACK_ROOT / ".env"), **os.environ}
+            _jellyfin = (
+                JellyfinClient(env.get("JELLYFIN_URL") or f"http://{MEDIA_LAN_IP}:8096"),
+                env.get("JELLYFIN_API_KEY", ""))
+        client, api_key = _jellyfin
+        return not api_key or is_playing_or_unknown(client, api_key)
+    except Exception:
+        return True
+
+
+def _swap_refusal(src: Path, identity: Identity | None) -> str | None:
+    """Why the finished output must NOT replace `src` now, else None. A render takes minutes:
+    an *arr import may have put a new file at this path, and playback may have started. Both
+    checks run right before the swap, whoever started this run. The identity re-stat comes LAST:
+    the Jellyfin request takes time too, and an import landing during it must be caught."""
+    if _playback_busy():
+        return "playback active, swap skipped"
+    if identity is None or file_identity(src) != identity:
+        return "source changed during normalize"
+    return None
+
+
 def _check_stream_regression(info: dict, new_info: dict) -> None:
     """Raise if pass 2 dropped a subtitle, audio or real-video track (video over
     `real_video_streams()`: the dropped cover art is deliberate)."""
@@ -159,7 +197,7 @@ def _check_stream_regression(info: dict, new_info: dict) -> None:
 
 
 def _process_file_inner_locked(src: Path, path_str: str, dry_run: bool) -> dict:
-
+    identity = file_identity(src)   # re-checked right before the swap
     info = ffprobe(src)
     a = primary_audio_stream(info)
     # A PCE-layout AAC primary (see aac_layout_unknown) must be re-encoded even when it is
@@ -275,6 +313,11 @@ def _process_file_inner_locked(src: Path, path_str: str, dry_run: bool) -> dict:
                 after = keyframe_count(remux_out, f"v:{real_v.index(idx)}")
                 if before is None or after is None or after < before:
                     raise RuntimeError(f"caption strip lost keyframes: {before}->{after}")
+
+        refusal = _swap_refusal(src, identity)
+        if refusal:
+            log(f"{refusal}: {src}; rendered output discarded, original kept")
+            return {"path": path_str, "status": "FAIL", "detail": refusal}
 
         if not _replace_and_tag(src, remux_out, final_path, backup_path):
             return {"path": path_str, "status": "TAG_FAIL",

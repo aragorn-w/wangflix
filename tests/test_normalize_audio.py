@@ -4,9 +4,11 @@ On tag-write failure the original is restored and False returned (caller reports
 so no replaced-but-untagged file is left for the driver to re-normalize every sweep.
 """
 import importlib.util
+import os
+import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -16,6 +18,16 @@ _spec = importlib.util.spec_from_file_location(
     "normalize_audio", str(PROJECT_ROOT / "normalize-audio.py"))
 na = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(na)
+
+_REAL_PLAYBACK_BUSY = na._playback_busy
+
+
+@pytest.fixture(autouse=True)
+def _playback_idle(monkeypatch):
+    """Every swap asks Jellyfin first and fails closed (no key or any error counts as playing), so the
+    tests run with an idle gate. The gate tests below call `_REAL_PLAYBACK_BUSY` or re-patch it."""
+    monkeypatch.setattr(na, "_playback_busy", lambda: False)
+    monkeypatch.setattr(na, "_jellyfin", None)
 
 
 def _setup(tmp_path, suffix):
@@ -196,16 +208,19 @@ def _audio_info(codec, channels, layout, tagged):
 
 
 def _process(tmp_path, monkeypatch, info, measured, dry_run=False, cc=(), remux_cc=(),
-             keyframes=(100, 100)):
+             keyframes=(100, 100), during_render=None):
     """`process_file` with every external tool faked; returns (result, mocks).
     `cc` / `remux_cc`: the closed-caption video indices the source / the remux output report.
-    `keyframes`: the (source, remux output) keyframe counts."""
+    `keyframes`: the (source, remux output) keyframe counts. `during_render(src)` runs inside the
+    faked render (the minutes in which the real source can change)."""
     monkeypatch.setattr(na, "LOG_FILE", tmp_path / "normalize-audio.log")
     src = tmp_path / "Movie (2024).mkv"
     src.write_bytes(b"ORIGINAL")
 
     def fake_render(src_, dst, *a, **k):
         Path(dst).write_bytes(b"PASS2")
+        if during_render:
+            during_render(Path(src_))
 
     def fake_remux(src_, dst):
         Path(dst).write_bytes(b"NORMALIZED")
@@ -443,3 +458,210 @@ def test_a_file_without_captions_never_counts_keyframes(tmp_path, monkeypatch):
                          _audio_info("aac", 2, "stereo", tagged=False), OFF_TARGET, cc=[])
     assert result["status"] == "FIXED"
     m["kf"].assert_not_called()
+
+
+# --- the swap: a source replaced during the render, or playback during it, never gets overwritten ---
+# Every swap path (full pass 2, layout-only, caption-only) ends in `_replace_and_tag`; the checks sit
+# right before it.
+
+SWAP_PATHS = pytest.mark.parametrize("info, measured, cc", [
+    (_audio_info("aac", 2, "stereo", tagged=False), OFF_TARGET, []),
+    (_audio_info("aac", 6, "unknown", tagged=True), OFF_TARGET, []),
+    (_audio_info("aac", 6, "5.1", tagged=True), OFF_TARGET, [0]),
+], ids=["full-pass", "layout-only", "caption-only"])
+
+NEW_IMPORT = b"A NEW IMPORT, LONGER THAN THE ORIGINAL"
+
+
+def _assert_original_kept(tmp_path, m, expected=b"ORIGINAL"):
+    assert m["src"].read_bytes() == expected
+    assert not m["src"].with_suffix(".mkv.pre-norm.bak").exists()
+    assert not (tmp_path / ".normalize-tmp").exists()      # pass-2 and remux temps removed
+    m["tag"].assert_not_called()
+
+
+@SWAP_PATHS
+def test_a_source_replaced_during_the_render_is_not_overwritten(tmp_path, monkeypatch, info, measured, cc):
+    result, m = _process(tmp_path, monkeypatch, info, measured, cc=cc,
+                         during_render=lambda src: src.write_bytes(NEW_IMPORT))
+    assert result["status"] == "FAIL" and result["detail"] == "source changed during normalize"
+    _assert_original_kept(tmp_path, m, expected=NEW_IMPORT)
+
+
+def _swap_in_same_size_file(src):
+    other = src.with_name("import.tmp")
+    other.write_bytes(src.read_bytes())
+    os.replace(other, src)                                  # a new inode, the same bytes
+
+
+def _touch(src):
+    st = src.stat()
+    os.utime(src, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+
+
+@pytest.mark.parametrize("change", [_swap_in_same_size_file, _touch],
+                         ids=["same-size-new-inode", "mtime-moved"])
+def test_any_change_to_the_source_identity_blocks_the_swap(tmp_path, monkeypatch, change):
+    result, m = _process(tmp_path, monkeypatch, _audio_info("aac", 2, "stereo", tagged=False),
+                         OFF_TARGET, during_render=change)
+    assert result["status"] == "FAIL" and result["detail"] == "source changed during normalize"
+    _assert_original_kept(tmp_path, m)
+
+
+def test_an_unchanged_source_is_swapped(tmp_path, monkeypatch):
+    result, m = _process(tmp_path, monkeypatch, _audio_info("aac", 2, "stereo", tagged=False),
+                         OFF_TARGET)
+    assert result["status"] == "FIXED" and m["src"].read_bytes() == b"NORMALIZED"
+
+
+@SWAP_PATHS
+def test_nothing_is_swapped_while_playback_is_active(tmp_path, monkeypatch, info, measured, cc):
+    monkeypatch.setattr(na, "_playback_busy", lambda: True)
+    result, m = _process(tmp_path, monkeypatch, info, measured, cc=cc)
+    assert result["status"] == "FAIL" and result["detail"] == "playback active, swap skipped"
+    m["render"].assert_called_once()                       # the render ran; only the swap was refused
+    _assert_original_kept(tmp_path, m)
+
+
+def test_the_source_is_rechecked_after_the_playback_call(tmp_path, monkeypatch):
+    """The Jellyfin request takes time: an import landing during it must still block the swap, so the
+    identity re-stat is the LAST check."""
+    src = tmp_path / "Movie (2024).mkv"
+
+    def idle_but_the_source_is_replaced_meanwhile():
+        src.write_bytes(NEW_IMPORT)
+        return False
+
+    monkeypatch.setattr(na, "_playback_busy", idle_but_the_source_is_replaced_meanwhile)
+    result, m = _process(tmp_path, monkeypatch, _audio_info("aac", 2, "stereo", tagged=False),
+                         OFF_TARGET)
+    assert result["status"] == "FAIL" and result["detail"] == "source changed during normalize"
+    _assert_original_kept(tmp_path, m, expected=NEW_IMPORT)
+
+
+@SWAP_PATHS
+def test_an_import_landing_while_the_sessions_request_is_in_flight_blocks_the_swap(
+        tmp_path, monkeypatch, info, measured, cc):
+    src = tmp_path / "Movie (2024).mkv"
+
+    def sessions():
+        src.write_bytes(NEW_IMPORT)                         # replaced while /Sessions is being answered
+        return []
+
+    _fake_jellyfin(monkeypatch, sessions)
+    monkeypatch.setattr(na, "_playback_busy", _REAL_PLAYBACK_BUSY)
+    result, m = _process(tmp_path, monkeypatch, info, measured, cc=cc)
+    assert result["status"] == "FAIL" and result["detail"] == "source changed during normalize"
+    _assert_original_kept(tmp_path, m, expected=NEW_IMPORT)
+
+
+def test_a_failed_swap_exits_non_zero_so_the_caller_can_retry(tmp_path, monkeypatch):
+    """The real `main()` maps only FIXED/SKIP/TAG_ONLY/DRY to exit 0; a refused swap must not be one."""
+    monkeypatch.setattr(na, "_playback_busy", lambda: True)
+    refused, _ = _process(tmp_path, monkeypatch, _audio_info("aac", 2, "stereo", tagged=False),
+                          OFF_TARGET)
+    assert refused["detail"] == "playback active, swap skipped"
+    monkeypatch.setattr(na, "process_file", lambda *a, **k: refused)
+    monkeypatch.setattr(sys, "argv", ["normalize-audio.py", refused["path"]])
+    with pytest.raises(SystemExit) as exit_info:
+        na.main()
+    assert exit_info.value.code not in (0, None)
+
+
+def test_the_in_place_tag_edit_is_not_gated_on_playback(tmp_path, monkeypatch):
+    """TAG_ONLY (on target, mkvpropedit) is not a swap."""
+    monkeypatch.setattr(na, "_playback_busy", lambda: pytest.fail("the gate must not be asked"))
+    result, m = _process(tmp_path, monkeypatch, _audio_info("aac", 2, "stereo", tagged=False),
+                         ON_TARGET)
+    assert result["status"] == "TAG_ONLY"
+    m["render"].assert_not_called()
+
+
+# --- the playback gate itself (fail closed) ---
+
+def _fake_jellyfin(monkeypatch, sessions, *, key="k", url=None):
+    monkeypatch.setattr(na, "load_env_file", lambda _p: {})
+    monkeypatch.delenv("JELLYFIN_API_KEY", raising=False)
+    monkeypatch.delenv("JELLYFIN_URL", raising=False)
+    if key is not None:
+        monkeypatch.setenv("JELLYFIN_API_KEY", key)
+    if url is not None:
+        monkeypatch.setenv("JELLYFIN_URL", url)
+    built = []
+
+    def factory(base_url, **kw):
+        client = MagicMock()
+        if isinstance(sessions, Exception):
+            client.now_playing_sessions.side_effect = sessions
+        elif callable(sessions):                     # answers late, after something else happened
+            client.now_playing_sessions.side_effect = lambda key: sessions()
+        else:
+            client.now_playing_sessions.return_value = sessions
+        built.append((base_url, client))
+        return client
+
+    monkeypatch.setattr(na, "JellyfinClient", factory)
+    monkeypatch.setattr(na, "_jellyfin", None)
+    return built
+
+
+@pytest.mark.parametrize("sessions, busy", [
+    ([], False),
+    ([{"NowPlayingItem": {"Name": "x"}}], True),
+    (None, True),                                    # unreachable, bad key, malformed: unknown
+    (RuntimeError("boom"), True),                    # any other client error
+], ids=["idle", "playing", "unknown", "client-error"])
+def test_the_gate_is_busy_unless_jellyfin_reports_nothing_playing(monkeypatch, sessions, busy):
+    _fake_jellyfin(monkeypatch, sessions)
+    assert _REAL_PLAYBACK_BUSY() is busy
+
+
+def test_the_gate_is_busy_without_an_api_key_and_never_asks_jellyfin(monkeypatch):
+    built = _fake_jellyfin(monkeypatch, [], key=None)
+    assert _REAL_PLAYBACK_BUSY() is True
+    assert all(c.now_playing_sessions.call_count == 0 for _, c in built)
+
+
+def test_the_gate_builds_one_client_on_first_use_from_the_environment(monkeypatch):
+    built = _fake_jellyfin(monkeypatch, [], url="http://jellyfin.example:8096")
+    assert built == []
+    _REAL_PLAYBACK_BUSY()
+    _REAL_PLAYBACK_BUSY()
+    assert [b for b, _ in built] == ["http://jellyfin.example:8096"]
+    assert built[0][1].now_playing_sessions.call_args.args == ("k",)
+
+
+@SWAP_PATHS
+@pytest.mark.parametrize("sessions, key, swapped", [
+    ([], "k", True),
+    ([{"NowPlayingItem": {"Name": "x"}}], "k", False),
+    (None, "k", False),
+    ([], None, False),
+], ids=["idle", "playing", "unknown", "no-api-key"])
+def test_the_real_gate_decides_the_swap_on_every_path(
+        tmp_path, monkeypatch, info, measured, cc, sessions, key, swapped):
+    _fake_jellyfin(monkeypatch, sessions, key=key)
+    monkeypatch.setattr(na, "_playback_busy", _REAL_PLAYBACK_BUSY)
+    result, m = _process(tmp_path, monkeypatch, info, measured, cc=cc)
+    if swapped:
+        assert result["status"] == "FIXED" and m["src"].read_bytes() == b"NORMALIZED"
+    else:
+        assert result["status"] == "FAIL" and result["detail"] == "playback active, swap skipped"
+        _assert_original_kept(tmp_path, m)
+
+
+# --- the contract `_normalize_audio_inline` reads: a locked file is a SKIP on stderr with exit 0 ---
+
+def test_a_locked_file_is_skipped_with_the_message_on_stderr_and_exit_0(tmp_path):
+    from media_stack.locking import acquire_file_lock
+    media = tmp_path / "Movie (2024).mkv"
+    media.write_bytes(b"x")
+    env = {k: v for k, v in os.environ.items() if k != "NORMALIZE_INHERIT_LOCK_PATH"}
+    env["VAR_DIR"] = str(tmp_path / "var")
+    with acquire_file_lock(media) as held:
+        assert held
+        r = subprocess.run([sys.executable, str(PROJECT_ROOT / "normalize-audio.py"), str(media)],
+                           capture_output=True, text=True, env=env, timeout=60)
+    assert r.returncode == 0
+    assert "locked by other pipeline" in r.stderr.strip().splitlines()[-1]
+    assert "locked by other pipeline" not in r.stdout

@@ -172,7 +172,7 @@ class Harness:
         Path(dst).write_bytes(b"MUXED")
         return True, "ok"
 
-    def _ffsubsync(self, video, srt_in, srt_out):
+    def _ffsubsync(self, video, srt_in, srt_out, log=None):
         self.sync_inputs.append(Path(srt_in).read_text())
         return False
 
@@ -1211,3 +1211,22 @@ def test_a_generated_or_forced_sidecar_never_takes_the_rejected_upgrade_path(tmp
     assert cs._upgrade_rejection_reasons(
         h.media, {sidecar: snap, gen: cs._read_snapshot(gen), forced: cs._read_snapshot(forced)},
         listing, record) == {"Movie (2024).en.srt": "why"}
+
+
+# --- an upgrade never normalizes: the state entry says nothing about audio normalization ---
+
+def test_an_upgrade_runs_no_normalization_and_records_no_normalized_flag(tmp_path, monkeypatch):
+    h = _upgrade_ready(tmp_path, monkeypatch, state_cache=True)
+    assert h.run()["status"] == "FIXED"
+    assert h.normalize_calls == []
+    assert "normalized" not in h.state()
+
+
+def test_an_upgrade_keeps_an_earlier_failed_normalization_on_record(tmp_path, monkeypatch):
+    """The rewritten entry must not forget `normalized: False`, or the file would never be retried."""
+    h = _upgrade_ready(tmp_path, monkeypatch, state_cache=True)
+    cs.update_state_entry(cs.STATE_FILE, str(h.media.resolve()), {**h.state(), "normalized": False})
+    assert h.run()["status"] == "FIXED"
+    assert h.normalize_calls == []
+    state = h.state()
+    assert state["upgraded"] is True and state["normalized"] is False

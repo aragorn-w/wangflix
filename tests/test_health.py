@@ -731,3 +731,55 @@ def test_unreadable_state_does_not_silently_wipe_history(tmp_path, aged):
     assert ok2 and ages2["x:A"] == 0.0
 
 
+
+
+# `normalized: False` = inline audio normalization failed (consolidate-subs.py retries it).
+
+def test_audio_warns_for_failed_normalizations_of_files_still_present(tmp_path, aged):
+    present, also = tmp_path / "a.mkv", tmp_path / "b.mkv"
+    present.write_text("x")
+    also.write_text("x")
+    hc = _hc(tmp_path)
+    st = {str(present): {"status": "fixed", "normalized": False},
+          str(also): {"status": "fixed", "normalized": False},
+          str(tmp_path / "ok.mkv"): {"status": "fixed", "normalized": True},
+          "/gone/missing.mkv": {"status": "fixed", "normalized": False}}
+    (tmp_path / "ok.mkv").write_text("x")
+    with patch.object(health.state, "load_state", return_value=st):
+        hc.probe_unnormalized_audio()
+    assert hc.results[-1][0] == "WARN"
+    assert "unnormalized=2" in hc.results[-1][1]
+    assert "05:00 consolidate scan retries" in hc.results[-1][2]
+
+
+def test_audio_is_ok_when_no_present_file_failed_normalization(tmp_path, aged):
+    """True, an unknown (missing key) and a gone file are not failures."""
+    present, unknown = tmp_path / "a.mkv", tmp_path / "old.mkv"
+    present.write_text("x")
+    unknown.write_text("x")
+    hc = _hc(tmp_path)
+    st = {str(present): {"status": "fixed", "normalized": True},
+          str(unknown): {"status": "fixed"},
+          "/gone/missing.mkv": {"status": "fixed", "normalized": False}}
+    with patch.object(health.state, "load_state", return_value=st):
+        hc.probe_unnormalized_audio()
+    assert [r[0] for r in hc.results] == ["OK"]
+
+
+def test_audio_probe_is_silent_without_a_usable_state_file(tmp_path, aged):
+    """`probe_unsynced_subs` already warns about a missing, empty or malformed state file."""
+    for bad in ({}, []):
+        hc = _hc(tmp_path)
+        with patch.object(health.state, "load_state", return_value=bad):
+            hc.probe_unnormalized_audio()
+        assert hc.results == []
+
+
+def test_run_all_includes_the_audio_probe(tmp_path):
+    hc = _hc(tmp_path)
+    for name in [n for n in dir(health.HealthCheck) if n.startswith("probe_")]:
+        setattr(hc, name, lambda *a, **k: None)
+    called = []
+    hc.probe_unnormalized_audio = lambda: called.append(1)
+    hc.run_all()
+    assert called == [1]

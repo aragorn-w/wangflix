@@ -346,3 +346,60 @@ def test_extract_track_writes_ass_and_ssa_natively_and_everything_else_as_srt(tm
     for codec in ("subrip", "webvtt", "mov_text"):
         assert _argv(codec)[0] == "srt"
     assert st.extract_track(src, 3, "hdmv_pgs_subtitle", tmp_path / "img") is False   # image: not here
+
+
+# --- run_ffsubsync: the failure reason reaches `log`, the return value is unchanged ---
+
+def _sync(tmp_path, run_kwargs, *, out_text=None, with_log=True):
+    """(returned bool, logged lines) from `run_ffsubsync` with `subprocess.run` faked."""
+    video, srt_in, srt_out = tmp_path / "v.mkv", tmp_path / "in.srt", tmp_path / "out.srt"
+    if out_text is not None:
+        srt_out.write_text(out_text)
+    lines: list[str] = []
+    with patch.object(st.subprocess, "run", **run_kwargs):
+        ok = st.run_ffsubsync(video, srt_in, srt_out, log=lines.append if with_log else None)
+    return ok, lines
+
+
+def test_ffsubsync_success_logs_nothing(tmp_path):
+    ok, lines = _sync(tmp_path, {"return_value": MagicMock(returncode=0, stderr="")}, out_text="1\n")
+    assert ok is True and lines == []
+
+
+def test_ffsubsync_logs_the_return_code_and_last_nonempty_stderr_line(tmp_path):
+    stderr = "Traceback (most recent call last):\n  File x\nValueError: no speech found\n\n \n"
+    ok, lines = _sync(tmp_path, {"return_value": MagicMock(returncode=2, stderr=stderr)})
+    assert ok is False
+    assert lines == ["ffsubsync failed: rc=2: ValueError: no speech found"]
+
+
+def test_ffsubsync_truncates_a_long_stderr_line_to_200_characters(tmp_path):
+    ok, lines = _sync(tmp_path, {"return_value": MagicMock(returncode=1, stderr="E" * 500)})
+    assert ok is False
+    assert lines == ["ffsubsync failed: rc=1: " + "E" * 200]
+
+
+def test_ffsubsync_logs_a_timeout(tmp_path):
+    ok, lines = _sync(tmp_path, {"side_effect": st.subprocess.TimeoutExpired("ffsubsync", 600)})
+    assert ok is False
+    assert lines == ["ffsubsync timed out after 600s"]
+
+
+@pytest.mark.parametrize("out_text", [None, ""], ids=["missing", "empty"])
+def test_ffsubsync_logs_an_output_that_is_missing_or_empty(tmp_path, out_text):
+    ok, lines = _sync(tmp_path, {"return_value": MagicMock(returncode=0, stderr="")},
+                      out_text=out_text)
+    assert ok is False
+    assert lines == ["ffsubsync output missing/empty"]
+
+
+def test_ffsubsync_logs_an_exception_with_its_type_and_message(tmp_path):
+    ok, lines = _sync(tmp_path, {"side_effect": FileNotFoundError("ffsubsync")})
+    assert ok is False
+    assert lines == ["ffsubsync failed: FileNotFoundError: ffsubsync"]
+
+
+def test_ffsubsync_failure_without_a_log_callback_still_returns_false(tmp_path):
+    ok, lines = _sync(tmp_path, {"return_value": MagicMock(returncode=1, stderr="boom")},
+                      with_log=False)
+    assert ok is False and lines == []

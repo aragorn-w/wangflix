@@ -16,7 +16,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from media_stack.paths import (  # noqa: E402
-    VAR_DIR, VAR_LOG, VAR_QUARANTINE_SUBTITLES, VAR_STATE, ensure_var_dirs,
+    MEDIA_LAN_IP, MEDIA_STACK_ROOT, VAR_DIR, VAR_LOG, VAR_QUARANTINE_SUBTITLES, VAR_STATE,
+    ensure_var_dirs, load_env_file,
 )
 ensure_var_dirs()
 from media_stack.config import (  # noqa: E402
@@ -47,6 +48,8 @@ from media_stack.mux import (  # noqa: E402
     ENG_DUB_TRACK_NAME, ENG_GENERATED_TRACK_NAME, ENG_TRACK_NAME, add_dub_subtitle, remux,
 )
 from media_stack.loudness import normalize_budget_s  # noqa: E402
+from media_stack.clients.jellyfin import JellyfinClient  # noqa: E402
+from media_stack.playback import is_playing_or_unknown  # noqa: E402
 from media_stack.locking import acquire_file_lock  # noqa: E402
 from media_stack.tags import set_consolidated_tag  # noqa: E402
 from media_stack import sublang, subverify  # noqa: E402
@@ -218,12 +221,15 @@ def _raise_on_sigterm(signum, frame) -> None:
     raise SystemExit(128 + signum)
 
 
-def _normalize_audio_inline(path: Path, locked_path: Path | None = None) -> None:
+def _normalize_audio_inline(path: Path, locked_path: Path | None = None) -> bool:
     """Run normalize-audio.py in a subprocess (its process pool and locks must not mix with
     ours). `locked_path` becomes NORMALIZE_INHERIT_LOCK_PATH so the child inherits our lock.
     Errors never propagate: consolidation is already committed. The cap is
     `normalize_budget_s(size)`; on expiry or interrupt the child's whole process group is
-    killed, leaving no orphan ffmpeg."""
+    killed, leaving no orphan ffmpeg.
+
+    Returns True only for "audio-normalize OK"; a timeout, a lock-conflict skip, a nonzero exit
+    and an exception all return False (the caller records it so a later scan can retry)."""
     script = Path(__file__).parent / "normalize-audio.py"
     env = {**os.environ}
     if locked_path is not None:
@@ -248,7 +254,7 @@ def _normalize_audio_inline(path: Path, locked_path: Path | None = None) -> None
         except subprocess.TimeoutExpired:
             _kill_process_group(proc)
             log(f"audio-normalize TIMEOUT ({_hms(budget_s)} budget), process group killed: {path}")
-            return
+            return False
         except BaseException:
             if proc is not None:
                 _kill_process_group(proc)
@@ -256,23 +262,26 @@ def _normalize_audio_inline(path: Path, locked_path: Path | None = None) -> None
         finally:
             if previous is not None:
                 signal.signal(signal.SIGTERM, previous)
-        # rc=0 is not enough: a "locked" SKIP also exits 0 and is a no-op.
-        stdout_tail = (stdout or "").strip().splitlines()[-1:] or [""]
-        last = stdout_tail[0]
-        if proc.returncode == 0 and "locked by other pipeline" in last:
-            log(f"audio-normalize SKIPPED (lock conflict): {path} — {last[:160]}")
+        # rc=0 is not enough: a "locked" SKIP also exits 0 and is a no-op. The child logs its
+        # result line to stderr, so look at the last line of both streams.
+        tails = [((text or "").strip().splitlines() or [""])[-1] for text in (stdout, stderr)]
+        lock_line = next((ln for ln in tails if "locked by other pipeline" in ln), "")
+        if proc.returncode == 0 and lock_line:
+            log(f"audio-normalize SKIPPED (lock conflict): {path} -- {lock_line[:160]}")
         elif proc.returncode == 0:
             log(f"audio-normalize OK: {path}")
+            return True
         else:
             tail = (stderr or "").strip().splitlines()[-1:] or [""]
             log(f"audio-normalize FAIL rc={proc.returncode}: {path} -- {tail[0][:200]}")
     except Exception as e:
         log(f"audio-normalize ERR: {path} -- {type(e).__name__}: {e}")
+    return False
 
 
 def _expose_tag_normalize(out: Path, path: Path, replacement: Path,
                           path_str: str, tag: bool = True,
-                          normalize: bool = True) -> tuple[dict | None, bool]:
+                          normalize: bool = True) -> tuple[dict | None, bool, bool | None]:
     """Swap the muxed `out` into `replacement`, stamp CONSOLIDATED_SUBS, optionally run
     inline normalization, all under the destination .mkv's lock (on .mp4 -> .mkv `path`'s
     lock does not cover the new file).
@@ -281,9 +290,10 @@ def _expose_tag_normalize(out: Path, path: Path, replacement: Path,
     file consolidated, and normalize-audio could re-encode audio or let ffmpeg auto-flag a
     default, bypassing `confident_default_audio`.
 
-    Returns `(early_result, tag_written)`; `early_result` is a SKIP (destination locked) or
-    FAIL (sibling .mkv appeared, or `out` is shorter than the source) dict for the caller to
-    return, else None. A failed tag is
+    Returns `(early_result, tag_written, normalized)`; `early_result` is a SKIP (destination
+    locked) or FAIL (sibling .mkv appeared, or `out` is shorter than the source) dict for the
+    caller to return, else None. `normalized` is None when normalization was not attempted
+    (`normalize=False`, or an early result), else whether it succeeded. A failed tag is
     logged, not rolled back (state.json backstops idempotency).
     """
     dest_lock = (acquire_file_lock(replacement) if replacement != path
@@ -293,19 +303,19 @@ def _expose_tag_normalize(out: Path, path: Path, replacement: Path,
             out.unlink(missing_ok=True)
             return ({"path": path_str, "status": "SKIP",
                      "detail": f"destination {replacement.name} locked by other runner"},
-                    False)
+                    False, None)
         # Re-check under the lock (TOCTOU with _process_locked's check).
         if replacement != path and replacement.exists():
             out.unlink(missing_ok=True)
             return ({"path": path_str, "status": "FAIL",
                      "detail": f"collision: sibling .mkv appeared for {path.name}"},
-                    False)
+                    False, None)
         # A short remux output once replaced full episodes: compare durations before the swap.
         problem = duration_shortfall(probe(path), probe(out), log)
         if problem:
             out.unlink(missing_ok=True)
             return ({"path": path_str, "status": "FAIL",
-                     "detail": f"duration verify: {problem}"}, False)
+                     "detail": f"duration verify: {problem}"}, False, None)
         # atomic same-filesystem rename: readers see the old file or the finished mux, never a partial one
         os.replace(out, replacement)
         if replacement != path and path.exists():
@@ -322,9 +332,10 @@ def _expose_tag_normalize(out: Path, path: Path, replacement: Path,
                 if not tag_written:
                     log(f"ERROR: CONSOLIDATED_SUBS tag write failed for {replacement} "
                         f"(consolidation done + state recorded; MKV idempotency marker missing)")
+        normalized = None
         if normalize:
-            _normalize_audio_inline(replacement, locked_path=replacement)
-        return (None, tag_written)
+            normalized = bool(_normalize_audio_inline(replacement, locked_path=replacement))
+        return (None, tag_written, normalized)
 
 
 # "Positively foreign": base subtag is a 2-3 letter ASCII code that is not English, not
@@ -998,7 +1009,7 @@ def _cleanup_no_main_english_impl(
                 "detail": f"collision: sibling .mkv exists for {path.name}"}
 
     # tag=False: stamping would stop this branch from ever running again.
-    early_result, _tag_written = _expose_tag_normalize(
+    early_result, _tag_written, _ = _expose_tag_normalize(
         out, path, replacement, path_str, tag=False, normalize=False)
     if early_result is not None:
         return early_result
@@ -1221,7 +1232,7 @@ def _add_late_dub(path: Path, path_str: str, dry_run: bool, info: dict | None,
             log(f"{path.name} changed while its dub subtitle was added; original kept")
             return {"path": path_str, "status": "SKIP",
                     "detail": "dub: the video changed, original kept"}
-        early_result, _tag_written = _expose_tag_normalize(
+        early_result, _tag_written, _ = _expose_tag_normalize(
             out, path, path, path_str, tag=False, normalize=False)
         if early_result is not None:
             return early_result
@@ -1230,9 +1241,13 @@ def _add_late_dub(path: Path, path_str: str, dry_run: bool, info: dict | None,
         else:
             log(f"WARNING: dub sidecar {sc_path} changed since it was read; left in place")
         size, mtime = file_key(path)
-        update_state_entry(STATE_FILE, str(path.resolve()),
-                           {**(prev or {"status": "skip-tag"}),
-                            "size": size, "mtime": mtime, "v": PIPELINE_VERSION})
+        key = str(path.resolve())
+        entry = {**(prev or {"status": "skip-tag"}),
+                 "size": size, "mtime": mtime, "v": PIPELINE_VERSION}
+        if _normalize_pending(load_state(STATE_FILE).get(key)):
+            # The tag-present call passes no `prev`: keep a failed normalization on record.
+            entry.update(status="fixed", normalized=False)
+        update_state_entry(STATE_FILE, key, entry)
         return {"path": path_str, "status": "FIXED",
                 "detail": f"dub subtitle added from {sc_path.name}"}
     finally:
@@ -1614,6 +1629,73 @@ def _upgrade_video_changed(path: Path, path_str: str, upgrade: _Upgrade, when: s
             "detail": f"upgrade: the video changed {when}, original kept"}
 
 
+def _normalize_pending(entry: dict | None) -> bool:
+    """`entry` records a FIXED pass whose inline audio normalization failed. Only an explicit
+    False counts: a missing key means unknown (older entries) and is never retried."""
+    return (entry is not None and entry.get("status") == "fixed"
+            and entry.get("normalized") is False)
+
+
+# (client, API key), built on the first retry that needs it: most scans never ask Jellyfin.
+_jellyfin: tuple[JellyfinClient, str] | None = None
+
+
+def _playback_busy() -> bool:
+    """Fail closed: True while something plays, when Jellyfin's status is unknown (any error)
+    and when no API key is configured."""
+    global _jellyfin
+    try:
+        if _jellyfin is None:
+            env = {**load_env_file(MEDIA_STACK_ROOT / ".env"), **os.environ}
+            _jellyfin = (
+                JellyfinClient(env.get("JELLYFIN_URL") or f"http://{MEDIA_LAN_IP}:8096"),
+                env.get("JELLYFIN_API_KEY", ""))
+        client, api_key = _jellyfin
+        return not api_key or is_playing_or_unknown(client, api_key)
+    except Exception:
+        return True
+
+
+def _merge_state_fields(key: str, fallback: dict, fields: dict) -> None:
+    """Merge `fields` into the CURRENT state entry for `key` (read under the lock, so another
+    writer's fields survive); `fallback` stands in if the entry vanished."""
+    def _merge(state: dict) -> dict:
+        state[key] = {**(state.get(key) or fallback), **fields}
+        return state
+
+    mutate_state(STATE_FILE, _merge)
+
+
+def _retry_failed_normalize(path: Path, key: str, prev: dict | None,
+                            video_identity: Identity | None, dry_run: bool) -> None:
+    """On a SKIP path, retry the audio normalization that an earlier FIXED pass recorded as
+    failed (`normalized: False`), once Jellyfin is idle. The caller holds `path`'s lock, and
+    `video_identity` is the file's identity from the start of the pass: if the file changed
+    while Jellyfin was asked (an *arr import), the retry is dropped and the state untouched, so
+    the new file is never recorded under the old entry. normalize-audio.py decides whether any
+    work is left (an already-normalized file is its "already v1" SKIP, exit 0). The state entry
+    changes on success alone; a failure leaves `normalized: False` for the next scan. Never
+    raises: the SKIP result stands."""
+    if dry_run or prev is None or not _normalize_pending(prev):
+        return
+    try:
+        if _playback_busy():
+            log(f"audio-normalize RETRY deferred (Jellyfin playing, unknown or no API key): {path}")
+            return
+        if video_identity is None or file_identity(path) != video_identity:
+            log(f"audio-normalize RETRY skipped (the file changed during the pass): {path}")
+            return
+        log(f"audio-normalize RETRY: {path}")
+        if not _normalize_audio_inline(path, locked_path=path):
+            log(f"audio-normalize RETRY FAILED, still normalized=False: {path}")
+            return
+        size, mtime = file_key(path)
+        _merge_state_fields(key, prev, {"size": size, "mtime": mtime, "normalized": True})
+        log(f"audio-normalize RETRY OK: {path}")
+    except Exception as exc:
+        log(f"audio-normalize RETRY ERR: {path} -- {type(exc).__name__}: {exc}")
+
+
 def _process_locked(path: Path, path_str: str, dry_run: bool = False) -> dict:
     if not path.is_file():
         return {"path": path_str, "status": "SKIP", "detail": "file gone after lock"}
@@ -1648,6 +1730,7 @@ def _process_locked(path: Path, path_str: str, dry_run: bool = False) -> dict:
                 return added
             foreign, redundant = _late_sidecar_sweep(path, dry_run, info, remembered,
                                                      video_identity)
+            _retry_failed_normalize(path, key, prev, video_identity, dry_run)
             return {"path": path_str, "status": "SKIP",
                     "detail": _late_sidecar_detail("state cache", foreign, redundant, dry_run)}
 
@@ -1663,11 +1746,15 @@ def _process_locked(path: Path, path_str: str, dry_run: bool = False) -> dict:
             if not dry_run:
                 entry = {"size": cur[0], "mtime": cur[1],
                          "v": PIPELINE_VERSION, "status": "skip-tag"}
+                if _normalize_pending(prev):
+                    # Keep the failed-normalize marker (and the status it needs) for the retry.
+                    entry.update(status="fixed", normalized=False)
                 if rejected:
                     entry[UPGRADE_REJECTED_KEY] = rejected
                 update_state_entry(STATE_FILE, key, entry)
             foreign, redundant = _late_sidecar_sweep(path, dry_run, info, remembered,
                                                      video_identity)
+            _retry_failed_normalize(path, key, prev, video_identity, dry_run)
             return {"path": path_str, "status": "SKIP",
                     "detail": _late_sidecar_detail("tag present", foreign, redundant, dry_run)}
     assert info is not None
@@ -2025,7 +2112,8 @@ def _process_locked(path: Path, path_str: str, dry_run: bool = False) -> dict:
             return {"path": path_str, "status": "FAIL", "detail": f"clean failed: {e}"}
 
         synced_srt = _workfile(workdir, "synced", ".srt")
-        sync_ok = run_ffsubsync(path, chosen_srt, synced_srt)
+        sync_ok = run_ffsubsync(path, chosen_srt, synced_srt,
+                                log=lambda reason: log(f"{reason}: {path}"))
         final_srt = synced_srt if sync_ok else chosen_srt
 
         out = path.with_suffix(path.suffix + f".consol.{os.getpid()}.tmp.mkv")
@@ -2087,7 +2175,7 @@ def _process_locked(path: Path, path_str: str, dry_run: bool = False) -> dict:
             if changed:
                 return changed
         # An upgrade never normalizes: its audio and video must stay the verified source.
-        early_result, tag_written = _expose_tag_normalize(
+        early_result, tag_written, normalized = _expose_tag_normalize(
             out, path, replacement, path_str, normalize=upgrade is None)
         if early_result is not None:
             return early_result
@@ -2138,11 +2226,16 @@ def _process_locked(path: Path, path_str: str, dry_run: bool = False) -> dict:
 
         new_key = f"{replacement.resolve()}"
         new_size, new_mtime = file_key(replacement)
-        update_state_entry(STATE_FILE, new_key, {"size": new_size, "mtime": new_mtime,
-                                                 "v": PIPELINE_VERSION,
-                                                 "status": "fixed", "synced": sync_ok,
-                                                 "tag_written": tag_written,
-                                                 **({"upgraded": True} if upgrade else {})})
+        entry = {"size": new_size, "mtime": new_mtime, "v": PIPELINE_VERSION,
+                 "status": "fixed", "synced": sync_ok, "tag_written": tag_written,
+                 **({"upgraded": True} if upgrade else {})}
+        # `normalized` is absent unless normalization ran (an upgrade never runs it). An upgrade
+        # must not forget an earlier failed run, or the file would never be retried.
+        if normalized is not None:
+            entry["normalized"] = normalized
+        elif _normalize_pending(prev):
+            entry["normalized"] = False
+        update_state_entry(STATE_FILE, new_key, entry)
         _clear_needs_english(replacement, dry_run)
 
         dropped_embedded = max(0, len(sub_streams) - (

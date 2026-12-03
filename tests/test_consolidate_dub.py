@@ -90,7 +90,7 @@ def _full_pass(tmp_path, *, audio=("jpn", "eng"), embedded=(), sidecars=(), fold
         Path(dst).write_text(texts[idx])
         return True
 
-    def _sync(video, srt_in, srt_out):
+    def _sync(video, srt_in, srt_out, log=None):
         run.syncs.append(Path(srt_in).read_text())
         return False
 
@@ -286,6 +286,21 @@ def test_a_new_dub_sidecar_is_added_to_a_processed_dual_file(tmp_path, cached):
     assert run.sweeps == []
     entry = cs.load_state(cs.STATE_FILE)[str(media.resolve())]
     assert (entry["size"], entry["mtime"]) == cs.file_key(media) and entry["v"] == cs.PIPELINE_VERSION
+
+
+def test_a_late_dub_keeps_a_failed_normalization_on_record(tmp_path):
+    """The tag-present call passes no `prev` and writes a fresh entry; `normalized: False` must survive it
+    (and the status the retry needs), or the file is never retried."""
+    key = str((tmp_path / "anime" / f"{STEM}.mkv").resolve())
+    cs.update_state_entry(cs.STATE_FILE, key, {          # a stale size/mtime: not the state-cache path
+        "size": 1, "mtime": 1, "v": cs.PIPELINE_VERSION, "status": "fixed", "normalized": False})
+    result, _, media = _late_dub(tmp_path, cached=False)
+
+    assert result["status"] == "FIXED"
+    entry = cs.load_state(cs.STATE_FILE)[key]
+    assert (entry["size"], entry["mtime"]) == cs.file_key(media)
+    assert entry["normalized"] is False and entry["status"] == "fixed"
+    assert cs._normalize_pending(entry)
 
 
 @pytest.mark.parametrize("kwargs, why", [

@@ -126,7 +126,7 @@ def test_expose_tag_normalize_success(tmp_path, suffix):
     out, path, replacement = _mux_and_dest(tmp_path, suffix)   # .mp4: the replacement is a distinct .mkv
     with patch.object(cs, "set_consolidated_tag", return_value=True), \
          patch.object(cs, "_normalize_audio_inline") as norm:
-        skip, tag_written = cs._expose_tag_normalize(out, path, replacement, str(path))
+        skip, tag_written, _ = cs._expose_tag_normalize(out, path, replacement, str(path))
     assert skip is None and tag_written is True
     assert replacement.read_bytes() == b"MUXED"             # swapped into place
     assert path.exists() == (replacement == path)           # an original .mp4 is removed
@@ -139,7 +139,7 @@ def test_expose_tag_normalize_normalize_false_skips_normalize(tmp_path):
     out, path, replacement = _mux_and_dest(tmp_path, ".mkv")
     with patch.object(cs, "set_consolidated_tag") as tag, \
          patch.object(cs, "_normalize_audio_inline") as norm:
-        skip, tag_written = cs._expose_tag_normalize(
+        skip, tag_written, _ = cs._expose_tag_normalize(
             out, path, replacement, str(path), tag=False, normalize=False)
     assert skip is None and tag_written is False
     assert replacement.read_bytes() == b"MUXED"   # swap still happened
@@ -155,7 +155,7 @@ def test_expose_tag_normalize_skips_when_dest_locked(tmp_path):
         assert held
         with patch.object(cs, "set_consolidated_tag") as tag, \
              patch.object(cs, "_normalize_audio_inline") as norm:
-            skip, tag_written = cs._expose_tag_normalize(out, path, replacement, str(path))
+            skip, tag_written, _ = cs._expose_tag_normalize(out, path, replacement, str(path))
         assert skip is not None and skip["status"] == "SKIP"
         assert tag.call_count == 0 and norm.call_count == 0  # no mutation
         assert path.exists()                                 # original untouched
@@ -167,7 +167,7 @@ def test_expose_tag_normalize_tag_failure_does_not_roll_back(tmp_path):
     out, path, replacement = _mux_and_dest(tmp_path, ".mkv")
     with patch.object(cs, "set_consolidated_tag", return_value=False), \
          patch.object(cs, "_normalize_audio_inline") as norm:
-        skip, tag_written = cs._expose_tag_normalize(out, path, replacement, str(path))
+        skip, tag_written, _ = cs._expose_tag_normalize(out, path, replacement, str(path))
     assert skip is None and tag_written is False
     assert replacement.read_bytes() == b"MUXED"     # NOT rolled back
     norm.assert_called_once()
@@ -179,7 +179,7 @@ def test_expose_tag_normalize_collision_under_lock_fails(tmp_path):
     replacement.write_bytes(b"SIBLING")              # collision present under lock
     with patch.object(cs, "set_consolidated_tag", return_value=True), \
          patch.object(cs, "_normalize_audio_inline") as norm:
-        early, tag_written = cs._expose_tag_normalize(out, path, replacement, str(path))
+        early, tag_written, _ = cs._expose_tag_normalize(out, path, replacement, str(path))
     assert early is not None and early["status"] == "FAIL"
     assert replacement.read_bytes() == b"SIBLING"    # not overwritten
     assert norm.call_count == 0                       # never reached normalize
@@ -202,7 +202,7 @@ def test_expose_tag_normalize_refuses_an_output_shorter_than_the_source(tmp_path
     with patch.object(cs, "probe", side_effect=_timed("1320.0", "169.0")), \
          patch.object(cs, "set_consolidated_tag") as tag, \
          patch.object(cs, "_normalize_audio_inline") as norm:
-        early, tag_written = cs._expose_tag_normalize(out, path, replacement, str(path))
+        early, tag_written, _ = cs._expose_tag_normalize(out, path, replacement, str(path))
     assert early is not None and early["status"] == "FAIL"
     assert early["detail"].startswith("duration verify: ")
     assert tag_written is False
@@ -222,7 +222,7 @@ def test_expose_tag_normalize_swaps_an_output_within_tolerance_or_unchecked(
     with patch.object(cs, "probe", side_effect=_timed(src_duration, out_duration)), \
          patch.object(cs, "set_consolidated_tag", return_value=True), \
          patch.object(cs, "_normalize_audio_inline"):
-        early, tag_written = cs._expose_tag_normalize(out, path, replacement, str(path))
+        early, tag_written, _ = cs._expose_tag_normalize(out, path, replacement, str(path))
     assert early is None and tag_written is True
     assert replacement.read_bytes() == b"MUXED"
     assert not path.exists()                                # the .mp4 original is replaced by the .mkv
@@ -240,7 +240,7 @@ def test_expose_tag_normalize_refuses_when_a_file_cannot_be_probed(tmp_path, fai
     with patch.object(cs, "probe", side_effect=fake), \
          patch.object(cs, "set_consolidated_tag") as tag, \
          patch.object(cs, "_normalize_audio_inline") as norm:
-        early, tag_written = cs._expose_tag_normalize(out, path, replacement, str(path))
+        early, tag_written, _ = cs._expose_tag_normalize(out, path, replacement, str(path))
     assert early is not None and early["status"] == "FAIL"
     assert early["detail"] == f"duration verify: {failing} could not be probed"
     assert path.read_bytes() == b"ORIGINAL" and not out.exists()
@@ -251,9 +251,10 @@ _ENGLISH_SRT = ("1\n00:00:01,000 --> 00:00:03,000\nI don't know what you want fr
                 "2\n00:00:04,000 --> 00:00:06,000\nWe should get out of here before they come back.\n")
 
 
-def _full_pass(tmp_path, src_duration, out_duration):
+def _full_pass(tmp_path, src_duration, out_duration, normalize_result=None, sync=None):
     """The ordinary full pass through `_process_locked` (English sidecar muxed in), every external tool faked;
-    the fake remux writes `MUXED` and the probes report the given container durations."""
+    the fake remux writes `MUXED` and the probes report the given container durations. `normalize_result` is what
+    the faked `_normalize_audio_inline` returns; `sync` replaces the faked `run_ffsubsync` (default: it fails)."""
     media = _media(tmp_path)
     sidecar = tmp_path / "Movie (2024).en.srt"
     sidecar.write_text(_ENGLISH_SRT)
@@ -272,13 +273,13 @@ def _full_pass(tmp_path, src_duration, out_duration):
          patch.object(cs, "probe", side_effect=fake_probe), \
          patch.object(cs, "already_processed", return_value=False), \
          patch.object(cs, "find_sidecar_subs", return_value=[(sidecar, False, False)]), \
-         patch.object(cs, "run_ffsubsync", return_value=False), \
+         patch.object(cs, "run_ffsubsync", **(sync or {"return_value": False})), \
          patch.object(cs, "original_language_for", return_value=None), \
          patch.object(cs, "get_audio_lang_pref", return_value=({"eng"}, "eng", False)), \
          patch.object(cs, "select_keep_audio", return_value=[1]), \
          patch.object(cs, "remux", side_effect=fake_remux), \
          patch.object(cs, "set_consolidated_tag", return_value=True) as tag, \
-         patch.object(cs, "_normalize_audio_inline") as norm, \
+         patch.object(cs, "_normalize_audio_inline", return_value=normalize_result) as norm, \
          patch.object(cs, "update_state_entry") as state:
         result = cs._process_locked(media, str(media), dry_run=False)
     return result, media, sidecar, tag, norm, state
@@ -491,3 +492,83 @@ def test_kill_process_group_takes_down_grandchildren():
             os.kill(grandchild, signal.SIGKILL)
         except ProcessLookupError:
             pass
+
+
+# --- the normalize outcome: `_normalize_audio_inline` return value, `_expose_tag_normalize`, the state entry ---
+
+def _inline(tmp_path, proc=None, popen_error=None):
+    media = tmp_path / "Movie.mkv"
+    media.write_bytes(b"x")
+    popen = (patch.object(cs.subprocess, "Popen", side_effect=popen_error) if popen_error
+             else patch.object(cs.subprocess, "Popen", return_value=proc))
+    killpg = _fake_killpg()
+    with popen, patch.object(cs.os, "killpg", side_effect=killpg):
+        return cs._normalize_audio_inline(media)
+
+
+def test_normalize_inline_returns_true_only_for_ok(tmp_path, _norm_log):
+    assert _inline(tmp_path, _fake_proc([("FIXED Movie.mkv\n", "")])) is True
+
+
+@pytest.mark.parametrize("proc, popen_error", [
+    (_fake_proc([_timeout(), ("", "")]), None),
+    # normalize-audio.py logs its result line to STDERR and exits 0 (see its main())
+    (_fake_proc([("", "2026-01-01 00:00:00 pid=1 SKIP     /m/Movie.mkv -- {'detail': 'locked by other "
+                      "pipeline (consolidate or sibling normalize)'}\n")]), None),
+    (_fake_proc([("SKIP locked by other pipeline (consolidate or sibling normalize)\n", "")]), None),
+    (_fake_proc([("", "ffmpeg: boom\n")], returncode=1), None),
+    (None, OSError("no fork")),
+], ids=["timeout", "lock-conflict-skip-on-stderr", "lock-conflict-skip-on-stdout", "nonzero-exit",
+        "exception"])
+def test_normalize_inline_returns_false_when_the_file_was_not_normalized(
+        tmp_path, _norm_log, proc, popen_error):
+    assert _inline(tmp_path, proc, popen_error) is False
+
+
+@pytest.mark.parametrize("inline_result, expected", [(True, True), (False, False)])
+def test_expose_tag_normalize_reports_the_normalize_outcome(tmp_path, inline_result, expected):
+    out, path, replacement = _mux_and_dest(tmp_path, ".mkv")
+    with patch.object(cs, "set_consolidated_tag", return_value=True), \
+         patch.object(cs, "_normalize_audio_inline", return_value=inline_result):
+        skip, _, normalized = cs._expose_tag_normalize(out, path, replacement, str(path))
+    assert skip is None and normalized is expected
+
+
+def test_expose_tag_normalize_reports_none_when_normalization_was_not_attempted(tmp_path):
+    out, path, replacement = _mux_and_dest(tmp_path, ".mkv")
+    with patch.object(cs, "set_consolidated_tag", return_value=True), \
+         patch.object(cs, "_normalize_audio_inline", return_value=True):
+        _, _, normalized = cs._expose_tag_normalize(
+            out, path, replacement, str(path), normalize=False)
+    assert normalized is None
+
+
+def test_expose_tag_normalize_reports_none_on_an_early_result(tmp_path):
+    out, path, replacement = _mux_and_dest(tmp_path, ".mp4")
+    replacement.write_bytes(b"SIBLING")
+    with patch.object(cs, "_normalize_audio_inline", return_value=True):
+        early, _, normalized = cs._expose_tag_normalize(out, path, replacement, str(path))
+    assert early is not None and normalized is None
+
+
+@pytest.mark.parametrize("inline_result", [True, False])
+def test_full_pass_records_whether_the_audio_was_normalized(tmp_path, inline_result):
+    result, _, _, _, norm, state = _full_pass(tmp_path, "1320.0", "1320.0",
+                                              normalize_result=inline_result)
+    assert result["status"] == "FIXED"
+    norm.assert_called_once()
+    (_, _, entry), _ = state.call_args
+    assert entry["status"] == "fixed" and entry["normalized"] is inline_result
+
+
+def test_full_pass_logs_why_ffsubsync_failed(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(cs, "LOG_FILE", tmp_path / "consolidate-subs.log")
+
+    def failing_sync(video, srt_in, srt_out, log=None):
+        log("ffsubsync failed: rc=1: no speech found")
+        return False
+
+    result, media, *_ = _full_pass(tmp_path, "1320.0", "1320.0",
+                                   sync={"side_effect": failing_sync})
+    assert result["status"] == "FIXED"
+    assert f"ffsubsync failed: rc=1: no speech found: {media}" in capsys.readouterr().out
