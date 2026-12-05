@@ -16,7 +16,10 @@ User=mediauser
 Group=mediauser
 Environment=PATH=$HOME/media-stack/.venv/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=/bin/bash $HOME/media-stack/consolidate-watch.sh
-Restart=on-failure
+# always, not on-failure: a stray SIGTERM (e.g. a kill aimed at the user's processes) is a
+# clean exit to systemd, so on-failure left the watcher dead for two days (2026-12-03).
+# `systemctl stop` still stops it for good.
+Restart=always
 RestartSec=10
 StandardOutput=append:$HOME/media-stack/var/log/consolidate-watch.service.log
 StandardError=append:$HOME/media-stack/var/log/consolidate-watch.service.log
