@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Supply a verified English subtitle for files waiting too long on Bazarr.
 
-`consolidate-subs.py` records files with no English candidate in
-`var/state/needs-english.json` (first_seen/last_seen, keyed by resolved path). Once a
-file has waited past `SUB_FALLBACK_AGE_HOURS` (default 24), this script tries subliminal
+`consolidate-subs.py` records files with no English candidate (or only an embedded forced
+English track) in `var/state/needs-english.json` (first_seen/last_seen, keyed by resolved
+path). Once a file has waited past `SUB_FALLBACK_AGE_HOURS` (default 24), this script tries subliminal
 (via `media_stack.subtitles.fetch_via_subliminal`), then local whisper transcription,
 and accepts only a result verified to belong to THIS file. Working files live in a
 per-file temp directory under `WORKDIR_ROOT` (local disk, never the media pool).

@@ -1355,18 +1355,24 @@ def test_a_rejected_main_sidecar_that_could_not_be_quarantined_is_never_muxed(tm
     assert danish.read_text() == DANISH_TEXT and not english.exists()
 
 
-# --- an accepted forced ASS track that cannot be converted is never handed to the remux ---
+# --- an accepted forced ASS track that cannot be converted is never handed to the remux as SRT, and never lost: the source track is stream-copied unchanged ---
 
-def test_a_forced_track_that_cannot_be_converted_and_no_sidecar_means_no_forced_track(tmp_path):
+def test_a_forced_track_that_cannot_be_converted_is_stream_copied_unchanged_not_dropped(tmp_path):
+    """sub-fallback can place a main sidecar beside a forced-only file: the second pass must keep the forced track."""
     media = _media(tmp_path)
     fail = _FakeAssToSrt(ok=False)
+    streams = [_VIDEO, _AUDIO, _eng_track(2, codec="ass", title="Forced", forced=True)]
     ctx = _forced_ass_ctx(media, tmp_path, _ass_of(SHORT_FORCED_ENGLISH).encode())
-    with ctx, patch.object(cs, "ass_to_srt", side_effect=fail):
+    with ctx, patch.object(cs, "ass_to_srt", side_effect=fail), patch.object(
+            cs, "probe",
+            side_effect=lambda p: {"streams": streams} if Path(p) == media
+            else _out_info(kept_codec="ass")):
         result = cs._process_locked(media, str(media), dry_run=False)
 
     assert result["status"] == "FIXED"                           # the main subtitle is unaffected
     assert len(fail.seen) == 1
-    assert ctx.forced_bytes == [None]                            # no forced track at all
+    assert ctx.kept_source_subs == [{2: {"default": False, "forced": True}}]   # its exact source flags
+    assert ctx.forced_bytes == [None]                            # no forced SRT was made from it
     assert ctx.muxed_bytes == [ENGLISH_TEXT.encode()]            # and nothing unconverted anywhere
 
 
@@ -1388,7 +1394,14 @@ def test_a_foreign_forced_track_tagged_eng_alone_is_needs_bazarr_tracked_and_dro
     assert str(media.resolve()) in json.loads(cs.NEEDS_ENGLISH_STATE_FILE.read_text())   # tracked
 
 
+def _tracker() -> dict:
+    """The needs-english tracker as written so far (empty if nothing was recorded)."""
+    f = cs.NEEDS_ENGLISH_STATE_FILE
+    return json.loads(f.read_text()) if f.exists() else {}
+
+
 def test_a_short_english_forced_track_alone_is_still_only_forced_english(tmp_path):
+    """Stays FAIL, but the file still lacks a full English subtitle, so sub-fallback must see it."""
     media = _media(tmp_path)
     result, remux_calls, _ = _run_cleanup(media, [_VIDEO, _AUDIO, _FORCED_TRACK],
                                           _extract_writing(SHORT_FORCED_ENGLISH))
@@ -1396,7 +1409,109 @@ def test_a_short_english_forced_track_alone_is_still_only_forced_english(tmp_pat
     assert result["status"] == "FAIL"
     assert result["detail"].startswith("only forced English")
     assert "nothing to clean" in result["detail"] and remux_calls == []   # the track is kept
-    assert not cs.NEEDS_ENGLISH_STATE_FILE.exists()
+    assert set(_tracker()) == {str(media.resolve())}                      # tracked for sub-fallback
+
+
+def test_a_tracked_forced_only_file_keeps_its_first_seen_on_the_next_run(tmp_path):
+    media = _media(tmp_path)
+
+    def run():
+        return _run_cleanup(media, [_VIDEO, _AUDIO, _FORCED_TRACK],
+                            _extract_writing(SHORT_FORCED_ENGLISH))[0]
+
+    key = str(media.resolve())
+    assert run()["status"] == "FAIL"
+    first = _tracker()[key]
+    aged = "2026-10-01T00:00:00.000000+00:00"
+    cs.NEEDS_ENGLISH_STATE_FILE.write_text(json.dumps({key: {**first, "first_seen": aged}}))
+
+    assert run()["status"] == "FAIL"
+
+    again = _tracker()[key]
+    assert again["first_seen"] == aged                 # not reset by an unchanged file
+    assert again["last_seen"] != first["last_seen"]    # but the entry was refreshed
+    assert again["identity"] == first["identity"]
+
+
+def test_a_forced_only_file_that_was_cleaned_is_tracked_under_its_new_path(tmp_path):
+    """A cleanup remux that swaps the file (`.mp4` to `.mkv`) moves the entry with it, as for NEEDS_BAZARR."""
+    media = _media(tmp_path, "Movie (2024).mp4")
+    foreign = _sub(3)
+    foreign["tags"]["language"] = "fre"
+    verify = {"streams": [*_CLEAN_VERIFY["streams"], {"codec_type": "subtitle"}]}
+    result, remux_calls, _ = _run_cleanup(
+        media, [_VIDEO, _AUDIO, _FORCED_TRACK, foreign], _extract_writing(SHORT_FORCED_ENGLISH),
+        verify=verify)
+
+    assert result["status"] == "FAIL" and result["detail"].startswith("only forced English")
+    assert "cleaned" in result["detail"] and len(remux_calls) == 1
+    assert set(_tracker()) == {str(media.with_suffix(".mkv").resolve())}
+
+
+@pytest.mark.parametrize("embedded_forced", [False, True], ids=["sidecar-only", "sidecar-and-embedded"])
+def test_a_forced_sidecar_keeps_forced_only_out_of_the_tracker(tmp_path, embedded_forced):
+    """sub-fallback skips any file with a forced sidecar (FORCED_SIDECAR_PRESENT), so recording one only makes useless hourly skips."""
+    media = _media(tmp_path)
+    forced = tmp_path / f"{media.stem}.en.forced.srt"
+    forced.write_text(SHORT_FORCED_ENGLISH)
+    streams = [_VIDEO, _AUDIO, *([_FORCED_TRACK] if embedded_forced else [])]
+
+    result, remux_calls, _ = _run_cleanup(media, streams, _extract_writing(SHORT_FORCED_ENGLISH),
+                                          sidecars=[(forced, True, False)])
+
+    assert result["status"] == "FAIL" and result["detail"].startswith("only forced English")
+    assert remux_calls == [] and forced.read_text() == SHORT_FORCED_ENGLISH
+    assert _tracker() == {}
+
+
+@pytest.mark.parametrize("converts, tracked", [(True, True), (False, False)],
+                         ids=["converts", "conversion-fails"])
+def test_an_embedded_forced_ass_track_is_tracked_only_if_it_converts_to_usable_text(
+        tmp_path, converts, tracked):
+    """Without usable SRT text a main sidecar could remux the unconverted forced track away, so the file stays out of sub-fallback."""
+    media = _media(tmp_path)
+    streams = [_VIDEO, _AUDIO, _eng_track(2, codec="ass", title="Forced", forced=True)]
+    fake = _FakeAssToSrt(SHORT_FORCED_ENGLISH, ok=converts)
+
+    with patch.object(cs, "ass_to_srt", side_effect=fake):
+        result, remux_calls, _ = _run_cleanup(
+            media, streams, _extract_writing(_ass_of(SHORT_FORCED_ENGLISH).encode()))
+
+    assert len(fake.seen) == 1                                   # the gate did try to convert
+    assert result["status"] == "FAIL" and result["detail"].startswith("only forced English")
+    assert remux_calls == []
+    assert (set(_tracker()) == {str(media.resolve())}) is tracked
+
+
+def test_a_forced_only_file_with_an_unreadable_forced_sidecar_is_not_tracked(tmp_path, monkeypatch):
+    """An unclassified forced sidecar is a tooling failure and stays out of sub-fallback, even with a usable embedded forced track."""
+    media = _media(tmp_path)
+    huge = tmp_path / f"{media.stem}.en.forced.srt"
+    huge.write_text(SHORT_FORCED_ENGLISH * 40)
+    monkeypatch.setattr(cs, "UPGRADE_MAX_SIDECAR_BYTES", len(SHORT_FORCED_ENGLISH) + 10)
+
+    result, remux_calls, _ = _run_cleanup(media, [_VIDEO, _AUDIO, _FORCED_TRACK],
+                                          _extract_writing(SHORT_FORCED_ENGLISH),
+                                          sidecars=[(huge, True, False)])
+
+    assert result["status"] == "FAIL"
+    assert result["detail"].startswith("only forced English (1 forced sidecar(s) unreadable or not text)")
+    assert remux_calls == [] and huge.exists()
+    assert _tracker() == {}
+
+
+def test_a_forced_only_file_whose_cleanup_fails_is_not_tracked(tmp_path):
+    """Like NEEDS_BAZARR: a failed cleanup returns its own FAIL detail and records nothing."""
+    media = _media(tmp_path)
+    failed = {"path": str(media), "status": "FAIL", "detail": "cleanup remux: mkvmerge exploded"}
+
+    with patch.object(cs, "_cleanup_no_main_english_impl", return_value=failed):
+        result = cs._cleanup_no_main_english(
+            media, str(media), "FAIL", "only forced English", [], [], [], None, [], False,
+            track_for_fallback=True)
+
+    assert result is failed
+    assert _tracker() == {}
 
 
 def test_an_unreadable_forced_track_alone_is_an_extraction_failure_and_is_kept(tmp_path):

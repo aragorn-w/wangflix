@@ -361,10 +361,10 @@ def test_dry_run_reports_the_dub_add_and_touches_nothing(tmp_path):
 
 # --- verification of a full pass that stream-copied an unreadable forced track ---
 
-def _verify_kept(tmp_path, out_subs, dub):
+def _verify_kept(tmp_path, out_subs, dub, extra_streams=()):
     kept = {5: {"default": False, "forced": True}}
     src = {"index": 5, "codec_name": "subrip"}
-    info = {"streams": [{"codec_type": "video"}, {"codec_type": "audio"}, *out_subs]}
+    info = {"streams": [{"codec_type": "video"}, {"codec_type": "audio"}, *out_subs, *extra_streams]}
     with patch.object(cs, "probe", return_value=info):
         return cs._verify_kept_source_subs(tmp_path / "out.mkv", 1, 1, src, kept, dub=dub)
 
@@ -380,3 +380,18 @@ def test_kept_source_subs_verification_expects_the_dub_after_the_main(tmp_path):
     assert _verify_kept(tmp_path, [forced, main], dub=False) is None
     assert "subs=3" in _verify_kept(tmp_path, [forced, main], dub=True)
     assert "dub subtitle" in _verify_kept(tmp_path, [forced, main, _out_sub("English (dub)", default=1)], dub=True)
+
+
+_KEPT_VERIFY_SUBS = [_out_sub("Forced", forced=1), _out_sub("English", default=1)]
+
+
+def test_kept_source_subs_verification_ignores_an_attached_cover(tmp_path):
+    """mkvmerge keeps image attachments (ffprobe: video with attached_pic), so a correct remux of a file with a cover is not a count mismatch."""
+    cover = {"codec_type": "video", "codec_name": "png", "disposition": {"attached_pic": 1}}
+    assert _verify_kept(tmp_path, _KEPT_VERIFY_SUBS, dub=False, extra_streams=[cover]) is None
+
+
+def test_kept_source_subs_verification_still_counts_a_bare_still_image_video_stream(tmp_path):
+    bare_still = {"codec_type": "video", "codec_name": "png", "disposition": {"attached_pic": 0}}
+    problem = _verify_kept(tmp_path, _KEPT_VERIFY_SUBS, dub=False, extra_streams=[bare_still])
+    assert problem is not None and "expected video=1" in problem and "got video=2" in problem

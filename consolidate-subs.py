@@ -861,17 +861,21 @@ def _cleanup_no_main_english(
     forced_text: dict | None, eng_image: list[dict],
     dry_run: bool,
     proven_foreign_sub_indices: frozenset[int] = frozenset(),
+    track_for_fallback: bool = False,
 ) -> dict:
     """On NEEDS_BAZARR, record the file in the needs-english tracker for `sub-fallback.py`.
-    `pre_identity` is captured BEFORE the impl so a new release still resets `first_seen`
-    while the impl's own remux does not."""
+    `track_for_fallback` records a non-NEEDS_BAZARR result too (only forced English, which
+    stays FAIL), unless the cleanup itself failed. `pre_identity` is captured BEFORE the
+    impl so a new release still resets `first_seen` while the impl's own remux does not."""
     pre_identity = _file_identity(path)
     result = _cleanup_no_main_english_impl(
         path, path_str, status, base_detail,
         sub_streams, audio_streams, video_streams,
         forced_text, eng_image, dry_run, proven_foreign_sub_indices,
     )
-    if result.get("status") == "NEEDS_BAZARR":
+    # A failed cleanup returns its own detail, so only a result still carrying `base_detail` counts.
+    if result.get("status") == "NEEDS_BAZARR" or (
+            track_for_fallback and str(result.get("detail", "")).startswith(base_detail)):
         _apply_cleanup_needs_english_update(path, pre_identity, Path(result["path"]), dry_run)
     return result
 
@@ -1577,17 +1581,20 @@ def _verify_upgrade_output(out: Path, video_streams: list[dict], audio_streams: 
 
 def _verify_kept_source_subs(out: Path, n_video: int, n_audio: int, src: "dict | None",
                              kept: dict[int, dict[str, bool]], dub: bool = False) -> str | None:
-    """Re-probe `out` of a full pass that stream-copied an unreadable embedded forced
-    English track (`kept`); the first mismatch, else None. Expects the source track (codec,
-    English tag, exact flags), then the new main English subtitle (default, not forced), then
-    with `dub` the "English (dub)" one (neither)."""
+    """Re-probe `out` of a full pass that stream-copied an unreadable (or unconverted)
+    embedded forced English track (`kept`); the first mismatch, else None. Expects the source
+    track (codec, English tag, exact flags), then the new main English subtitle (default, not
+    forced), then with `dub` the "English (dub)" one (neither)."""
     if src is None:
         return "no source track to compare with"
     info = probe(out)
     if not info:
         return "probe of the remuxed file failed"
     streams = info.get("streams", [])
-    out_v = [s for s in streams if s.get("codec_type") == "video"]
+    # mkvmerge keeps image attachments, which ffprobe reports as video with `attached_pic`;
+    # `n_video` excludes them. A bare still-image video stream must still be counted.
+    out_v = [s for s in streams if s.get("codec_type") == "video"
+             and not (s.get("disposition") or {}).get("attached_pic")]
     out_a = [s for s in streams if s.get("codec_type") == "audio"]
     out_s = [s for s in streams if s.get("codec_type") == "subtitle"]
     n_subs = 3 if dub else 2
@@ -1810,6 +1817,11 @@ def _process_locked(path: Path, path_str: str, dry_run: bool = False) -> dict:
             forced_track_unreadable = True
             unreadable_forced_stream = forced_text
             forced_text = None
+        elif forced_gate.state == "accepted" and forced_gate.text is None:
+            # English, but no SRT could be made from it (ASS conversion failed): the source
+            # track is stream-copied unchanged rather than lost. Not "unreadable": no
+            # unclassified note, and `forced_text` stays for the "only forced English" branch.
+            unreadable_forced_stream = forced_text
     unclassified_parts = []
     if unclassified_forced:
         unclassified_parts.append(f"{len(unclassified_forced)} forced sidecar(s) unreadable or not text")
@@ -1873,11 +1885,20 @@ def _process_locked(path: Path, path_str: str, dry_run: bool = False) -> dict:
 
     if not main_candidates and not eng_image and not sidecar_main:
         if sidecar_forced or forced_text:
+            # Stays FAIL, but a file whose only forced English is a usable EMBEDDED track still
+            # needs a main subtitle, so it joins the tracker. Not with a forced sidecar
+            # (sub-fallback skips those), an unclassified note (a tooling failure) or a forced
+            # track that did not convert (a main sidecar could then remux it away).
+            track_for_fallback = (
+                not sidecar_forced and not unclassified_note
+                and forced_gate is not None and forced_gate.state == "accepted"
+                and forced_gate.text is not None)
             return _cleanup_no_main_english(
                 path, path_str, "FAIL",
                 "only forced English" + (f" ({unclassified_note})" if unclassified_note else ""),
                 sub_streams, audio_streams, video_streams_all,
                 forced_text, eng_image, dry_run, early_proven_foreign,
+                track_for_fallback=track_for_fallback,
             )
         if unclassified_note:
             # A tooling problem, not "no English candidates" (sub-fallback would place a
@@ -2127,16 +2148,17 @@ def _process_locked(path: Path, path_str: str, dry_run: bool = False) -> dict:
             changed = _upgrade_video_changed(path, path_str, upgrade, "before the remux")
             if changed:
                 return changed
-        # An unreadable forced track is not proven foreign: unless a readable one replaces
-        # it, it is stream-copied unchanged.
+        # An unreadable forced track, or one that passed the gate but did not convert to SRT,
+        # is not proven foreign: unless a readable one replaces it, it is stream-copied unchanged.
         kept_source_subs: dict[int, dict[str, bool]] | None = None
         if (upgrade is None and unreadable_forced_stream is not None
                 and forced_srt_final is None):
             disp = unreadable_forced_stream.get("disposition") or {}
             kept_source_subs = {unreadable_forced_stream["index"]: {
                 "default": bool(disp.get("default")), "forced": bool(disp.get("forced"))}}
-            log(f"keeping the unreadable embedded forced track "
-                f"{unreadable_forced_stream['index']} of {path} unchanged")
+            log(f"keeping the embedded forced track "
+                f"{unreadable_forced_stream['index']} of {path} unchanged "
+                f"(unreadable or not converted)")
         extra: dict = {}
         if kept_source_subs:
             extra["kept_source_subs"] = kept_source_subs
