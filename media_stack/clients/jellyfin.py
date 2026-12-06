@@ -24,7 +24,8 @@ class JellyfinClient:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:
                 return r.status, r.read()
         except urllib.error.HTTPError as e:
-            return e.code, e.read()
+            with e:   # an HTTPError is the open response; close it once the body is read
+                return e.code, e.read()
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             raise NetworkError(f"{method} {url}: {type(e).__name__}: {e}") from e
 

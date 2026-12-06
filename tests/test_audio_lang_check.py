@@ -7,7 +7,6 @@ state/lock/log/workdir/media path at `tmp_path` and runs `main()` under `patch.d
 ..., clear=True)`. Scripted sequences are consumed lazily (`iter`/`next`), never `list()`ed.
 """
 
-import importlib.util
 import json
 import os
 import sys
@@ -23,13 +22,10 @@ from media_stack.subverify import ExtractionInterrupted
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-_spec = importlib.util.spec_from_file_location(
-    "audio_lang_check", str(PROJECT_ROOT / "audio-lang-check.py")
-)
-alc = importlib.util.module_from_spec(_spec)
+from tests._scripts import load_script
+
 # Config is a dataclass under `from __future__ import annotations`; dataclasses resolves its annotations via sys.modules.
-sys.modules[_spec.name] = alc
-_spec.loader.exec_module(alc)
+alc = load_script("audio-lang-check.py", "audio_lang_check", register=True)
 
 NOW = 1_800_000_000.0
 HOUR = 3600.0
@@ -51,7 +47,7 @@ def _isolate(tmp_path, monkeypatch):
     (tmp_path / "media").mkdir()
 
 
-def _cfg(**overrides) -> "alc.Config":
+def _cfg(**overrides):
     base = dict(jellyfin_url="http://jf:8096", jellyfin_key="key", budget_min=20.0,
                 max_wait_min=15.0, whisper_lid_model="small", whisper_threads=2)
     base.update(overrides)
@@ -582,14 +578,6 @@ def test_workdir_is_under_workdir_root_and_removed_even_when_the_check_errors(wo
     assert not list(alc.WORKDIR_ROOT.iterdir())
 
 # --- candidate selection ---------------------------------------------------------
-
-def _make_video(root: Path, rel: str, age_s: float, now: float = NOW, size: int = 10) -> Path:
-    p = root / rel
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_bytes(b"x" * size)
-    os.utime(p, (now - age_s, now - age_s))
-    return p
-
 
 def test_select_candidates_newest_first_and_only_mkv_mp4_under_movies_and_tv(tmp_path):
     root = tmp_path / "media"
@@ -1166,7 +1154,7 @@ def test_very_long_titles_are_split_over_messages_within_telegram_s_limit_oldest
 def test_both_credentials_in_the_environment_never_touch_the_plugin_env_file():
     env = {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "42", "HOME": "/nonexistent"}
     with patch.dict(os.environ, env, clear=True), \
-         patch.object(alc, "load_env_file", side_effect=AssertionError("must not be read")), \
+         patch("media_stack.clients.telegram.load_env_file", side_effect=AssertionError("must not be read")), \
          patch.object(alc, "telegram_send", return_value=True) as send:
         assert alc._notify("hello") is None
     send.assert_called_once_with("tok", "42", "hello")
@@ -1191,7 +1179,7 @@ def test_credentials_come_from_the_environment_then_the_plugin_env_file(tmp_path
 def test_a_failure_reading_the_plugin_env_is_logged_and_fails_soft(tmp_path, exc, capsys):
     env = {"TELEGRAM_ENV": str(tmp_path / "plugin.env")}
     with patch.dict(os.environ, env, clear=True), \
-         patch.object(alc, "load_env_file", side_effect=exc), \
+         patch("media_stack.clients.telegram.load_env_file", side_effect=exc), \
          patch.object(alc, "telegram_send") as send:
         assert alc._notify("hello") == "no Telegram credentials"
     send.assert_not_called()
@@ -1472,16 +1460,13 @@ def _real_var_snapshot():
 
 def test_importing_the_script_calls_no_directory_creator_and_touches_no_real_var():
     before = _real_var_snapshot()
-    spec = importlib.util.spec_from_file_location(
-        "audio_lang_check_import_probe", str(PROJECT_ROOT / "audio-lang-check.py"))
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
+    name = "audio_lang_check_import_probe"
     spy = Mock()
     try:
         with patch.object(real_paths, "ensure_var_dirs", spy):
-            spec.loader.exec_module(mod)
+            load_script("audio-lang-check.py", name, register=True)
     finally:
-        sys.modules.pop(spec.name, None)
+        sys.modules.pop(name, None)
     spy.assert_not_called()
     assert _real_var_snapshot() == before
 

@@ -11,7 +11,8 @@ Don't hardcode the test count in docs. `ls tests/` is authoritative: `test_<modu
 
 ## Conventions for new tests
 
-- **Import the production code under test; don't shell out.** Pure helpers import from the package (`from media_stack.audio import select_keep_audio`). Hyphenated scripts (`consolidate-subs.py`, `normalize-audio.py`, ...) need `importlib.util.spec_from_file_location` only when their orchestration is under test (`test_audio_selection.py` keeps the shim); prefer package imports.
+- **Import the production code under test; don't shell out.** Pure helpers import from the package (`from media_stack.audio import select_keep_audio`). Hyphenated scripts (`consolidate-subs.py`, `normalize-audio.py`, ...) are loaded with `tests/_scripts.py::load_script(filename, name, register=..., ignore_exit=...)` (the one importlib shim; `register=True` for a script with dataclasses under `from __future__ import annotations`) only when their orchestration is under test; prefer package imports.
+- **Close what you open.** `pyproject.toml` turns `ResourceWarning` (an unclosed lock file, an unclosed `HTTPError`) and unraisable exceptions into failures.
 - **Name each test by the BEHAVIOR it verifies** (`test_anime_path_single_jpn`), not the implementation. Use a `_stream(...)` helper for synthetic stream dicts (`test_audio_selection.py`).
 - **Mock at the module boundary:** `subprocess.run` / `Popen`, `requests.*`, `faster_whisper`, ADB/Telegram/Jellyfin. Never run real ffmpeg/mkvmerge, never touch the network.
 - **Scripted fakes consume sequences LAZILY.** A `list()` over `itertools.repeat` once ate 29 GB and OOM-killed the host. Run anything heavy under a memory cap (`systemd-run --user --scope -p MemoryMax=4G -p MemorySwapMax=0 ...`).

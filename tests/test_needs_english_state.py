@@ -4,7 +4,6 @@ NEEDS_BAZARR upserts an entry (`first_seen` kept, `last_seen` moves), FIXED remo
 nothing, and `consolidate-subs.state.json` is not written on NEEDS_BAZARR (its cache key would hide a later sidecar).
 """
 
-import importlib.util
 import json
 import re
 import sys
@@ -17,11 +16,9 @@ import pytest
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-_spec = importlib.util.spec_from_file_location(
-    "consolidate_subs_needs_english", str(PROJECT_ROOT / "consolidate-subs.py")
-)
-cs = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(cs)
+from tests._scripts import load_script
+
+cs = load_script("consolidate-subs.py", "consolidate_subs_needs_english")
 
 
 def _media(tmp_path: Path, name: str = "Movie (2024).mkv") -> Path:

@@ -1,7 +1,6 @@
 """`sub-fallback.py`, the hourly ASR fallback: Popen, the model plumbing and `JellyfinClient` are mocked and every var/ path is under `tmp_path`."""
 
 import fcntl
-import importlib.util
 import itertools
 import json
 import multiprocessing
@@ -22,20 +21,17 @@ from media_stack.subverify import ExtractionInterrupted
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-_spec = importlib.util.spec_from_file_location(
-    "sub_fallback", str(PROJECT_ROOT / "sub-fallback.py")
-)
-sf = importlib.util.module_from_spec(_spec)
+from tests._scripts import load_script
+
 # Config is a dataclass under `from __future__ import annotations` (resolved via sys.modules), so register the module before exec_module.
-sys.modules[_spec.name] = sf
-_spec.loader.exec_module(sf)
+sf = load_script("sub-fallback.py", "sub_fallback", register=True)
 
 # Captured before the autouse `_assume_revalidation_passes` fixture stubs it; the revalidation tests restore it.
 _REAL_REVALIDATE_CANDIDATE = sf._revalidate_candidate
 
 
 _MKV = b"\x1a\x45\xdf\xa3"
-_PROBED = {"streams": [], "format": {}}
+_PROBED: dict = {"streams": [], "format": {}}
 _DURATION_INFO = {"streams": [], "format": {"duration": "1200"}}
 _BUSY = [{"Id": "a", "NowPlayingItem": {}}]
 _HI_SRT = "1\n00:00:00,000 --> 00:00:02,000\nHi.\n"
@@ -68,7 +64,7 @@ def _assume_revalidation_passes(monkeypatch):
     monkeypatch.setattr(sf, "_revalidate_candidate", lambda video, cfg: None)
 
 
-def _cfg(**overrides) -> "sf.Config":
+def _cfg(**overrides):
     base = dict(
         jellyfin_url="http://jf:8096", jellyfin_key="realkey",
         age_hours=24.0, budget_min=50.0, pipeline_timeout_min=60.0,
@@ -80,7 +76,7 @@ def _cfg(**overrides) -> "sf.Config":
     return sf.Config(**base)
 
 
-def _budget(max_wait_min: float = 30.0) -> "sf.PlaybackWaitBudget":
+def _budget(max_wait_min: float = 30.0):
     """A fresh per-candidate playback-wait budget, as `process_candidate` creates."""
     return sf.PlaybackWaitBudget(max_wait_min)
 

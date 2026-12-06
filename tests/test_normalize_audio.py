@@ -3,7 +3,6 @@
 On tag-write failure the original is restored and False returned (caller reports TAG_FAIL),
 so no replaced-but-untagged file is left for the driver to re-normalize every sweep.
 """
-import importlib.util
 import os
 import subprocess
 import sys
@@ -14,10 +13,10 @@ import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
-_spec = importlib.util.spec_from_file_location(
-    "normalize_audio", str(PROJECT_ROOT / "normalize-audio.py"))
-na = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(na)
+
+from tests._scripts import load_script
+
+na = load_script("normalize-audio.py", "normalize_audio")
 
 _REAL_PLAYBACK_BUSY = na._playback_busy
 

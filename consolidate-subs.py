@@ -252,7 +252,8 @@ def _normalize_audio_inline(path: Path, locked_path: Path | None = None) -> bool
             )
             stdout, stderr = proc.communicate(timeout=budget_s)
         except subprocess.TimeoutExpired:
-            _kill_process_group(proc)
+            if proc is not None:
+                _kill_process_group(proc)
             log(f"audio-normalize TIMEOUT ({_hms(budget_s)} budget), process group killed: {path}")
             return False
         except BaseException:
@@ -390,7 +391,7 @@ def _gate_embedded_forced(path: Path, forced: dict) -> _ForcedGate:
     try:
         ext = ".ass" if forced.get("codec_name") in ASS_CODECS else ".srt"
         ftmp = _workfile(scratch, "forced", ext)
-        if not extract_track(path, idx, forced.get("codec_name"), ftmp):
+        if not extract_track(path, idx, forced.get("codec_name") or "", ftmp):
             log(f"embedded forced track {idx} in {path} could not be extracted; "
                 f"not counted as forced English")
             return _ForcedGate("unreadable", None, {})
@@ -674,8 +675,9 @@ def _embedded_track_is_english(path: Path, track: dict, forced: bool = False) ->
     text = None
     for start, dur in _EMBEDDED_SAMPLE_WINDOWS:
         try:
+            # `idx` is None only for a track without "index"; ffprobe streams always carry one.
             text = subverify.embedded_text_window(
-                path, idx, track.get("codec_name") or "", start, dur)
+                path, idx, track.get("codec_name") or "", start, dur)  # type: ignore[arg-type]
         except Exception as exc:
             log(f"WARNING: cannot sample embedded subtitle {idx} of {path}: "
                 f"{type(exc).__name__}: {exc}")
@@ -705,7 +707,7 @@ def _upgrade_rejection_reasons(path: Path, snaps: dict[Path, _Snapshot | None],
         return None
     real = [sc for sc, forced, _sdh in sidecars
             if not forced and not is_generated_sidecar(path, sc)]
-    known = {sc: snaps[sc] for sc in real if snaps.get(sc) is not None}
+    known = {sc: snap for sc in real if (snap := snaps.get(sc)) is not None}
     verdicts = _recorded_verdicts(record, video_identity, known)
     if verdicts is None:
         return None
@@ -1072,7 +1074,7 @@ def _embedded_candidate(path: Path, s: dict,
     converted) or "rejected" (the content gate proved it foreign)."""
     ext = ".ass" if s.get("codec_name") in ASS_CODECS else ".srt"
     tmp = _workfile(workdir, f"embedded{s['index']}", ext)
-    if not extract_track(path, s["index"], s.get("codec_name"), tmp):
+    if not extract_track(path, s["index"], s.get("codec_name") or "", tmp):
         return None, "failed"
     # Gate the extracted file before any ASS/SSA conversion.
     try:
@@ -1418,10 +1420,10 @@ def _generated_upgrade_check(path: Path, cur: tuple[int, int], prev: dict | None
         return None, None, None
 
     info = probe(path)
-    consolidated = bool(info) and (
+    consolidated = bool(info and (
         already_processed(info)
-        or (bool(prev) and prev.get("size") == cur[0] and prev.get("mtime") == cur[1]
-            and prev.get("v") == PIPELINE_VERSION and prev.get("status") == "fixed"))
+        or (prev and prev.get("size") == cur[0] and prev.get("mtime") == cur[1]
+            and prev.get("v") == PIPELINE_VERSION and prev.get("status") == "fixed")))
     if not info or not consolidated:
         return None, info, None
     gen_tracks = [s for s in info.get("streams", [])
@@ -1443,7 +1445,8 @@ def _generated_upgrade_check(path: Path, cur: tuple[int, int], prev: dict | None
         return None, info, None
 
     try:
-        duration = float((info.get("format") or {}).get("duration"))
+        # A missing duration (None) raises the TypeError caught below.
+        duration = float((info.get("format") or {}).get("duration"))  # type: ignore[arg-type]
     except (TypeError, ValueError):
         duration = 0.0
 
@@ -1931,6 +1934,7 @@ def _process_locked(path: Path, path_str: str, dry_run: bool = False) -> dict:
         consumed_from: dict[Path, Path] = {}  # working file -> its sidecar (upgrade)
         for n, (sc_path, is_sdh, sc_generated) in enumerate(sidecar_main):
             sc_ident: Identity | None = None
+            local: Path | None
             if upgrade is not None:
                 # The verified bytes, not the file as it is now.
                 try:

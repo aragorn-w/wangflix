@@ -202,7 +202,7 @@ def _process_file_inner_locked(src: Path, path_str: str, dry_run: bool) -> dict:
     a = primary_audio_stream(info)
     # A PCE-layout AAC primary (see aac_layout_unknown) must be re-encoded even when it is
     # tagged v1 or already on target.
-    relayout = bool(a) and aac_layout_unknown(a)
+    relayout = a is not None and aac_layout_unknown(a)
     # H.264 streams with embedded CEA-608/708 captions: Jellyfin's NVENC transcode passes them
     # through and iOS shows them as an always-on subtitle, so pass 2 strips them.
     cc = closed_caption_video_indices(src)

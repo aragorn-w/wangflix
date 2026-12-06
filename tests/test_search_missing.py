@@ -8,7 +8,6 @@ Isolation: os.environ is patched with clear=True and load_env_file is stubbed; b
 apps are mocked ArrClients.  (media_stack.paths still reads the real .env at import;
 here the service URLs are only lookup keys for the mocks.)
 """
-import importlib.util
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -17,10 +16,10 @@ import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
-_spec = importlib.util.spec_from_file_location(
-    "search_missing", str(PROJECT_ROOT / "search-missing.py"))
-sm = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(sm)
+
+from tests._scripts import load_script
+
+sm = load_script("search-missing.py", "search_missing")
 
 ENV = {"SONARR_API_KEY": "s", "RADARR_API_KEY": "r"}
 

@@ -11,7 +11,6 @@ Only RFC 5737 documentation addresses appear here: the repo is public.
 """
 import copy
 import fcntl
-import importlib.util
 import json
 import re
 import subprocess
@@ -23,14 +22,12 @@ import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
-_spec = importlib.util.spec_from_file_location(
-    "shield_check", str(PROJECT_ROOT / "shield-check.py"))
-assert _spec is not None and _spec.loader is not None
-sc = importlib.util.module_from_spec(_spec)
+
+from tests._scripts import load_script
+
 # The dataclasses are defined under `from __future__ import annotations`; the
 # dataclasses module resolves string annotations through sys.modules.
-sys.modules[_spec.name] = sc
-_spec.loader.exec_module(sc)
+sc = load_script("shield-check.py", "shield_check", register=True)
 
 LIVING = "192.0.2.10:5555"
 BEDROOM = "192.0.2.11:5555"

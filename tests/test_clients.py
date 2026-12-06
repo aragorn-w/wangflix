@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import sys
 import urllib.error
 from pathlib import Path
@@ -15,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from media_stack.clients.arr import ArrClient
 from media_stack.clients.qbit import QBitClient
 from media_stack.clients.bazarr import BazarrClient
-from media_stack.clients.telegram import send as telegram_send
+from media_stack.clients.telegram import credentials as telegram_credentials, send as telegram_send
 from media_stack.clients.jellyfin import JellyfinClient, NetworkError
 
 
@@ -395,6 +396,37 @@ def test_telegram_send_success():
 def test_telegram_send_returns_false_on_failure(urlopen_kw):
     with patch("urllib.request.urlopen", **urlopen_kw):
         assert telegram_send("123:ABC", "test-chat-id", "hi") is False
+
+
+def test_telegram_credentials_env_pair_never_reads_the_file():
+    env = {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "42"}
+    with patch.dict(os.environ, env, clear=True), \
+         patch("media_stack.clients.telegram.load_env_file",
+               side_effect=AssertionError("must not be read")):
+        assert telegram_credentials() == ("tok", "42")
+
+
+@pytest.mark.parametrize("env, expected", [
+    ({"TELEGRAM_BOT_TOKEN": "tok"}, ("tok", "99")),
+    ({"TELEGRAM_CHAT_ID": "7"}, ("filetok", "7")),
+    ({}, ("filetok", "99")),
+], ids=["token_from_env", "chat_from_env", "both_from_file"])
+def test_telegram_credentials_fill_gaps_from_the_env_file(tmp_path, env, expected):
+    env_file = tmp_path / "telegram.env"
+    env_file.write_text("TELEGRAM_BOT_TOKEN=filetok\nTELEGRAM_CHAT_ID=99\n")
+    with patch.dict(os.environ, {**env, "TELEGRAM_ENV": str(env_file)}, clear=True):
+        assert telegram_credentials() == expected
+
+
+def test_telegram_credentials_unreadable_file_fails_soft_and_logs():
+    logged: list[str] = []
+    with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_ENV": "/x/t.env"},
+                    clear=True), \
+         patch("media_stack.clients.telegram.load_env_file", side_effect=PermissionError("denied")):
+        assert telegram_credentials(logged.append) == ("tok", "")
+        assert telegram_credentials() == ("tok", "")   # no logger: still fail soft, silently
+    assert len(logged) == 1
+    assert "could not read the Telegram .env" in logged[0] and "PermissionError" in logged[0]
 
 
 # --- JellyfinClient (urllib-based; mock urllib.request.urlopen) ---

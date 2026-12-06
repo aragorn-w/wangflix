@@ -1,6 +1,5 @@
 """Tests for media_stack.sweeps — orphan .tmp.mkv + workdir cleanup."""
 
-import importlib.util
 import os
 import sys
 import time
@@ -13,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from media_stack.config import SWEEP_MIN_AGE_S
 from media_stack.sweeps import pid_is_running_script, sweep_orphans
+from tests._scripts import load_script
 
 
 @pytest.mark.parametrize("pid, script, expected", [
@@ -156,13 +156,7 @@ def test_normtmp_workdir_never_removed(tmp_path, relpath, age_s):
 
 def _consolidate_in_workdir(name, tmp_path, monkeypatch):
     """consolidate-subs.py loaded as `name`, plus a relative single-file invocation from inside a .normalize-tmp workdir."""
-    spec = importlib.util.spec_from_file_location(
-        name, Path(__file__).resolve().parent.parent / "consolidate-subs.py")
-    m = importlib.util.module_from_spec(spec)
-    try:
-        spec.loader.exec_module(m)
-    except SystemExit:
-        pass
+    m = load_script("consolidate-subs.py", name, ignore_exit=True)
     d = tmp_path / ".normalize-tmp"
     d.mkdir()
     (d / ".Movie.4242.pass2.mkv").write_bytes(b"X")

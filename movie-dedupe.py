@@ -25,7 +25,7 @@ from pathlib import Path
 
 from media_stack import paths
 from media_stack.clients.arr import ArrClient
-from media_stack.clients.telegram import send as telegram_send
+from media_stack.clients.telegram import credentials as telegram_credentials, send as telegram_send
 from media_stack.dedupe import choose_keeper, is_video
 from media_stack.locking import acquire_file_lock, lock_path_for
 from media_stack.probe import already_processed, probe
@@ -57,11 +57,7 @@ def _video_meta(folder: Path, name: str) -> dict:
 
 def _notify(summary: str) -> None:
     """Best-effort; the token comes from the plugin .env, never the stack .env."""
-    env_path = Path(os.environ.get(
-        "TELEGRAM_ENV", str(Path.home() / ".claude" / "channels" / "telegram" / ".env")))
-    vals = paths.load_env_file(env_path)
-    token = os.environ.get("TELEGRAM_BOT_TOKEN") or vals.get("TELEGRAM_BOT_TOKEN", "")
-    chat = os.environ.get("TELEGRAM_CHAT_ID") or vals.get("TELEGRAM_CHAT_ID", "")
+    token, chat = telegram_credentials(log)
     if not token or not chat:
         log("notify skipped: no Telegram credentials")
         return

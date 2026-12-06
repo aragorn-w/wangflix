@@ -5,7 +5,7 @@ effect: credential creation, response-shape parsing, and failure paths that coul
 the operator out.  The hyphenated script is loaded via importlib.
 """
 
-import importlib.util
+import email.message
 import io
 import json
 import sys
@@ -19,11 +19,9 @@ import pytest
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-_spec = importlib.util.spec_from_file_location(
-    "jf_mint", str(PROJECT_ROOT / "jellyfin-mint-api-key.py")
-)
-jf = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(jf)
+from tests._scripts import load_script
+
+jf = load_script("jellyfin-mint-api-key.py", "jf_mint")
 
 
 # --- helpers ---
@@ -44,7 +42,7 @@ def _resp(status: int, body: bytes | str = b""):
 def _http_error(code: int, body: bytes = b""):
     """Build an HTTPError exception in the same shape urlopen raises."""
     return urllib.error.HTTPError(
-        url="http://x", code=code, msg="err", hdrs=None, fp=io.BytesIO(body)
+        url="http://x", code=code, msg="err", hdrs=email.message.Message(), fp=io.BytesIO(body)
     )
 
 

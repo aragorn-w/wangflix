@@ -7,7 +7,6 @@ the Hollywood-with-side-dub false-positive guard, and canonical-family dedup.
 `consolidate-subs.py` is a hyphenated entry script, so it is loaded via importlib.
 """
 
-import importlib.util
 import sys
 from pathlib import Path
 
@@ -16,11 +15,9 @@ import pytest
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-_spec = importlib.util.spec_from_file_location(
-    "consolidate_subs", str(PROJECT_ROOT / "consolidate-subs.py")
-)
-cs = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(cs)
+from tests._scripts import load_script
+
+cs = load_script("consolidate-subs.py", "consolidate_subs")
 
 from media_stack import audio  # noqa: E402
 from media_stack.audio import confident_default_audio, is_anime, is_dual_audio  # noqa: E402

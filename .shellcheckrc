@@ -1,0 +1,4 @@
+# Follow the `# shellcheck source=...` directives (the scripts source lib/paths.sh), resolved
+# against each script's own directory rather than the current one.
+external-sources=true
+source-path=SCRIPTDIR

@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 
 from media_stack import subverify as sv
+from tests._scripts import load_script
 
 
 # --- english_audio_stream / is_audio_explicitly_english -----------------
@@ -901,14 +902,11 @@ def test_judge_counts_evidence_only_where_both_sides_have_text():
 
 
 def test_upgrade_thresholds_are_the_ones_sub_fallback_uses():
-    import importlib.util
-    root = Path(__file__).resolve().parent.parent
-    spec = importlib.util.spec_from_file_location("sub_fallback_thresholds", str(root / "sub-fallback.py"))
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod  # the Config dataclass resolves annotations through sys.modules
+    name = "sub_fallback_thresholds"
     try:
-        spec.loader.exec_module(mod)
+        # register: the Config dataclass resolves annotations through sys.modules
+        mod = load_script("sub-fallback.py", name, register=True)
     finally:
-        sys.modules.pop(spec.name, None)
+        sys.modules.pop(name, None)
     assert (mod.MIN_WORD_RATIO, mod.MIN_BIGRAM_RATIO, mod.MIN_ASR_WORDS) == (
         sv.MIN_WORD_RATIO, sv.MIN_BIGRAM_RATIO, sv.MIN_ASR_WORDS) == (0.60, 0.40, 15)

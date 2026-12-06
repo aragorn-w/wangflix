@@ -5,7 +5,6 @@ Through the real `_process_locked` (and `_add_late_dub` via its skip paths). Rea
 ranking, the state file (in `tmp_path`). Faked: ffprobe, track extraction, ffsubsync, mkvmerge, tag writers.
 """
 
-import importlib.util
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,11 +15,9 @@ import pytest
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-_spec = importlib.util.spec_from_file_location(
-    "consolidate_subs_dub", str(PROJECT_ROOT / "consolidate-subs.py")
-)
-cs = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(cs)
+from tests._scripts import load_script
+
+cs = load_script("consolidate-subs.py", "consolidate_subs_dub")
 
 STEM = "Show S01E01"
 ORIGINAL = b"\x1a\x45\xdf\xa3 original"

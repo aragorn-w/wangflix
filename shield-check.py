@@ -63,6 +63,7 @@ import secrets
 import shlex
 import subprocess
 import sys
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -70,7 +71,9 @@ from typing import Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from media_stack.clients.telegram import send as telegram_send  # noqa: E402
+from media_stack.clients.telegram import (  # noqa: E402
+    credentials as telegram_credentials, send as telegram_send,
+)
 from media_stack.locking import acquire_singleton_lock  # noqa: E402
 from media_stack.paths import (  # noqa: E402
     MEDIA_STACK_ROOT, VAR_RUN, VAR_STATE, ensure_var_dirs, load_env_file,
@@ -583,28 +586,9 @@ def build_message(alerts: dict[str, list[str]]) -> str:
     return "\n".join([*lines, "", LOG_POINTER])
 
 
-def telegram_credentials() -> tuple[str, str]:
-    """`(token, chat_id)`, either possibly empty. Process env wins; the Telegram plugin's
-    `.env` (`TELEGRAM_ENV`, never the repo's `.env`) fills in the rest."""
-    token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-    chat = os.environ.get("TELEGRAM_CHAT_ID", "")
-    if token and chat:
-        return token, chat
-    env_path = None
-    try:
-        env_path = Path(os.environ.get("TELEGRAM_ENV")
-                        or Path.home() / ".claude" / "channels" / "telegram" / ".env")
-        vals = load_env_file(env_path)
-    except Exception as exc:
-        log(f"notify: could not read the Telegram .env ({env_path}): "
-            f"{type(exc).__name__}: {exc}")
-        return token, chat
-    return token or vals.get("TELEGRAM_BOT_TOKEN", ""), chat or vals.get("TELEGRAM_CHAT_ID", "")
-
-
 def send_alert(text: str) -> bool:
     """NEVER raises: missing credentials or a failed send return False and the caller keeps its state."""
-    token, chat = telegram_credentials()
+    token, chat = telegram_credentials(log)
     if not token or not chat:
         log("notify skipped: no Telegram credentials")
         return False
@@ -619,6 +603,13 @@ def send_alert(text: str) -> bool:
 
 def main(argv: list[str] | None = None, *, adb: AdbRunner | None = None,
          send: Callable[[str], bool] | None = None) -> int:
+    # Closing the lock file drops the flock, so it stays held until main() returns.
+    with ExitStack() as held:
+        return _main(held, argv, adb, send)
+
+
+def _main(held: ExitStack, argv: list[str] | None, adb: AdbRunner | None,
+          send: Callable[[str], bool] | None) -> int:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--device", metavar="NAME",
@@ -654,7 +645,6 @@ def main(argv: list[str] | None = None, *, adb: AdbRunner | None = None,
     if adb is None:
         adb = make_adb_runner(env.get("ADB") or "adb")
     notify = not args.no_notify
-    lock_fp = None   # keep referenced: the flock goes with it
     stored: dict[str, DeviceState] = {}
     if notify:
         # Read state, maybe send, write state: one run at a time.
@@ -663,6 +653,7 @@ def main(argv: list[str] | None = None, *, adb: AdbRunner | None = None,
         if lock_fp is None:
             log("another shield-check run holds the lock; nothing was checked")
             return EXIT_BUSY
+        held.callback(lock_fp.close)
         stored = load_states(STATE_FILE)
     else:
         log("--no-notify: nothing will be sent and no state written")

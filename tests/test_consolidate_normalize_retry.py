@@ -7,7 +7,6 @@ state file (in `tmp_path`), the playback gate in the gate tests. Faked: ffprobe,
 late-sidecar sweep (a spy, to pin its order).
 """
 
-import importlib.util
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -17,11 +16,9 @@ import pytest
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-_spec = importlib.util.spec_from_file_location(
-    "consolidate_subs_normretry", str(PROJECT_ROOT / "consolidate-subs.py")
-)
-cs = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(cs)
+from tests._scripts import load_script
+
+cs = load_script("consolidate-subs.py", "consolidate_subs_normretry")
 
 BOTH_PATHS = pytest.mark.parametrize(
     "state_matches, detail", [(True, "state cache"), (False, "tag present")],

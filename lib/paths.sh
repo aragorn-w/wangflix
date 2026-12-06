@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Sourceable host-identity loader; precedence matches media_stack/paths.py: process env > .env > defaults.
 #
 # NON-EXECUTING .env parser: Compose syntax allows command substitutions that `source` would

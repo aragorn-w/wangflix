@@ -26,7 +26,7 @@ from pathlib import Path
 
 from media_stack import paths
 from media_stack.clients.arr import ArrClient
-from media_stack.clients.telegram import send as telegram_send
+from media_stack.clients.telegram import credentials as telegram_credentials, send as telegram_send
 from media_stack.dedupe import choose_keeper, episode_key, group_by_episode, is_video
 from media_stack.locking import acquire_file_lock
 from media_stack.probe import already_processed, probe
@@ -77,11 +77,7 @@ def _video_meta(folder: Path, name: str) -> dict:
 
 def _notify(summary: str) -> None:
     """Best-effort; the token comes from the plugin .env, not the stack .env."""
-    env_path = Path(os.environ.get(
-        "TELEGRAM_ENV", str(Path.home() / ".claude" / "channels" / "telegram" / ".env")))
-    vals = paths.load_env_file(env_path)
-    token = os.environ.get("TELEGRAM_BOT_TOKEN") or vals.get("TELEGRAM_BOT_TOKEN", "")
-    chat = os.environ.get("TELEGRAM_CHAT_ID") or vals.get("TELEGRAM_CHAT_ID", "")
+    token, chat = telegram_credentials(log)
     if not token or not chat:
         log("notify skipped: no Telegram credentials")
         return
@@ -136,14 +132,14 @@ def _tracked_by_episode(arr: ArrClient, series_id: int) -> tuple[dict, dict, dic
         f["relativePath"]: fid
         for fid, f in ep_files_by_id.items()
     }
-    tracked_by_ep: dict[tuple[int, int], str] = {}
-    episode_by_file_id: dict[int, set[tuple[int, int]]] = {}
+    tracked_by_ep: dict[tuple[int | None, int | None], str] = {}
+    episode_by_file_id: dict[int, set[tuple[int | None, int | None]]] = {}
     for e in raw_episodes or []:
         if not e.get("hasFile"):
             continue
         fid = e.get("episodeFileId")
         f = ep_files_by_id.get(fid)
-        if not f:
+        if not f or fid is None:
             continue
         key = (e.get("seasonNumber"), e.get("episodeNumber"))
         tracked_by_ep[key] = os.path.basename(f["relativePath"])
@@ -238,7 +234,8 @@ def main(argv: list[str] | None = None) -> int:
                 base = os.path.basename(path)
                 if not base:
                     continue
-                if path != f"{root.rstrip('/')}/{base}":
+                # `root` is None only when `series_list` was emptied above, so this never runs then.
+                if path != f"{(root or '').rstrip('/')}/{base}":
                     log(f"  ignoring Sonarr series {path!r} — outside accepted "
                         f"root {root!r}")
                     continue
@@ -411,6 +408,7 @@ def main(argv: list[str] | None = None) -> int:
 
                         if not safe:
                             # RISKY + --force: rescan so Sonarr re-imports the keeper, then verify.
+                            assert arr is not None and series_id is not None  # guarded above
                             if not arr.rescan_series(series_id):
                                 log(f"  WARNING: {label}: RescanSeries command "
                                     f"submission failed — verifying anyway")

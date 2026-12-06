@@ -76,6 +76,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -261,7 +262,7 @@ def select_candidates(
 
 def _has_consolidated_tag(path: Path) -> bool:
     info = probe(path)
-    return bool(info) and already_processed(info)
+    return info is not None and already_processed(info)
 
 
 def drop_stale_entries(stale_entries: dict[str, object]) -> int:
@@ -818,6 +819,7 @@ def process_candidate(video: Path, cfg: Config, jellyfin: JellyfinClient,
                 rec["result"] = "TOO_FEW_CUES"
                 return rec
 
+        assert source is not None   # set together with chosen_text above
         rec["source"] = source
         wait_while_playing(jellyfin, cfg, budget)  # ASR/subliminal take minutes; re-check before placing
         dest = _sidecar_dest(video, source)
@@ -1031,6 +1033,12 @@ def _append_jsonl(path: Path, rec: dict) -> None:
 
 
 def main() -> int:
+    # Closing the lock file drops the flock, so it stays held until main() returns.
+    with ExitStack() as held:
+        return _main(held)
+
+
+def _main(held: ExitStack) -> int:
     signal.signal(signal.SIGTERM, _handle_sigterm)
 
     ap = argparse.ArgumentParser(
@@ -1045,6 +1053,7 @@ def main() -> int:
     lock_fp = acquire_singleton_lock(DUB_LOCK_FILE if args.dub else LOCK_FILE)
     if lock_fp is None:
         return 0  # another instance is running; exit quietly, not an error
+    held.callback(lock_fp.close)
 
     env = {**load_env_file(MEDIA_STACK_ROOT / ".env"), **os.environ}
     cfg = load_config(env)

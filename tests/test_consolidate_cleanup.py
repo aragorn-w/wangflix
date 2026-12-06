@@ -11,7 +11,6 @@ default when the source has none.
 outside `MEDIA_ROOT`, so `original_language_for` returns None without a network call unless a test patches it.
 """
 
-import importlib.util
 import sys
 from contextlib import ExitStack
 from pathlib import Path
@@ -23,11 +22,9 @@ import pytest
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-_spec = importlib.util.spec_from_file_location(
-    "consolidate_subs_cleanup", str(PROJECT_ROOT / "consolidate-subs.py")
-)
-cs = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(cs)
+from tests._scripts import load_script
+
+cs = load_script("consolidate-subs.py", "consolidate_subs_cleanup")
 
 
 @pytest.fixture(autouse=True)

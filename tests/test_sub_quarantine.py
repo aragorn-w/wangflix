@@ -1,7 +1,6 @@
 """Content-gate quarantine mechanics in consolidate-subs.py, through the real `_process_locked` with ffmpeg/mkvmerge mocked."""
 
 import errno
-import importlib.util
 import json
 import os
 import sys
@@ -16,15 +15,12 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 import media_stack.paths as _paths  # noqa: E402
+from tests._scripts import load_script
 
-_spec = importlib.util.spec_from_file_location(
-    "consolidate_subs_quarantine", str(PROJECT_ROOT / "consolidate-subs.py")
-)
-cs = importlib.util.module_from_spec(_spec)
 # consolidate-subs.py calls `ensure_var_dirs()` at import; stub it so loading the module cannot
 # touch this checkout's real var/ tree.
 with patch.object(_paths, "ensure_var_dirs"):
-    _spec.loader.exec_module(cs)
+    cs = load_script("consolidate-subs.py", "consolidate_subs_quarantine")
 
 
 @pytest.fixture(autouse=True)
@@ -487,7 +483,7 @@ class _patched_full_path:
         self.kept_source_subs: list = []       # remux(kept_source_subs=...) per call (None when not passed)
         self.muxed_bytes: list[bytes] = []     # the subtitle file exactly as mkvmerge would read it
         self.forced_bytes: list[bytes | None] = []
-        self._patches = []
+        self._patches: list = []
 
     def __enter__(self):
         def _fake_remux(src, dst, video_idx, audio_idx, eng_srt, forced_srt,
@@ -561,7 +557,7 @@ def _run_image_only_fetch(tmp_path, fetched_text: str, info_format: dict | None)
     """Image-subtitle fallback with `fetched_text` as the subliminal download and `info_format` as the probe's `format` object (None = absent). Returns `(result, ctx)`."""
     media = _media(tmp_path)
     streams = [_VIDEO, _AUDIO, _sub(2, "hdmv_pgs_subtitle")]
-    info = {"streams": streams}
+    info: dict = {"streams": streams}
     if info_format is not None:
         info["format"] = info_format
 
@@ -1280,7 +1276,8 @@ class _FakeAssToSrt:
     """`ass_to_srt` stand-in: records the ASS bytes it got and, unless `ok=False`, writes a small good SRT (so a conversion that ran would succeed)."""
 
     def __init__(self, output: str = ENGLISH_TEXT, ok: bool = True):
-        self.output, self.ok, self.seen = output, ok, []
+        self.output, self.ok = output, ok
+        self.seen: list[bytes] = []
 
     def __call__(self, ass_path, srt_path):
         self.seen.append(Path(ass_path).read_bytes())

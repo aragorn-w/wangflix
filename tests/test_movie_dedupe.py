@@ -3,7 +3,6 @@
 Drives SAFE/RISKY classification and move-to-recycle against a temp movies tree and a
 mocked Radarr client; the recycle lands beside the temp dir.
 """
-import importlib.util
 import sys
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
@@ -13,10 +12,29 @@ import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
-_spec = importlib.util.spec_from_file_location(
-    "movie_dedupe", str(PROJECT_ROOT / "movie-dedupe.py"))
-md = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(md)
+
+from tests._scripts import load_script
+
+md = load_script("movie-dedupe.py", "movie_dedupe")
+
+
+def test_notify_without_credentials_logs_and_sends_nothing(tmp_path, monkeypatch, capsys):
+    for key in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("TELEGRAM_ENV", str(tmp_path / "no-such.env"))
+    with patch.object(md, "telegram_send") as send:
+        md._notify("summary")
+    send.assert_not_called()
+    assert "notify skipped: no Telegram credentials" in capsys.readouterr().out
+
+
+def test_notify_sends_with_the_environment_credentials(monkeypatch, capsys):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "tok")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    with patch.object(md, "telegram_send", return_value=True) as send:
+        md._notify("summary")
+    send.assert_called_once_with("tok", "42", "summary")
+    assert "notify sent" in capsys.readouterr().out
 
 
 def _make_pair(movies: Path, folder: str) -> Path:

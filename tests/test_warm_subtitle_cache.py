@@ -1,7 +1,6 @@
 """`warm-subtitle-cache.py`: target selection, the playback gate, the deadline and the failure
 abort, with a scripted fake Jellyfin client, a fake clock and no network."""
 
-import importlib.util
 import json
 import os
 import sys
@@ -14,12 +13,10 @@ from media_stack.clients.jellyfin import NetworkError
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-_spec = importlib.util.spec_from_file_location(
-    "warm_subtitle_cache", str(PROJECT_ROOT / "warm-subtitle-cache.py"))
-wsc = importlib.util.module_from_spec(_spec)
+from tests._scripts import load_script
+
 # The module defines dataclasses under `from __future__ import annotations`.
-sys.modules[_spec.name] = wsc
-_spec.loader.exec_module(wsc)
+wsc = load_script("warm-subtitle-cache.py", "warm_subtitle_cache", register=True)
 
 KEY = "SECRET-API-KEY"
 _BUSY = [{"Id": "s", "NowPlayingItem": {"Id": "x"}}]
@@ -250,7 +247,8 @@ def test_a_real_run_fetches_every_target_and_logs_a_summary(world, capsys):
 def test_a_held_lock_exits_zero_without_fetching(world, capsys):
     held = wsc.acquire_singleton_lock(wsc.LOCK_FILE)
     assert held is not None
-    assert wsc.main() == 0
+    with held:
+        assert wsc.main() == 0
     assert world.paths == [] and "holds the lock" in capsys.readouterr().out
 
 

@@ -62,6 +62,7 @@ require_cmd mkvextract  "tag XML extraction in media_stack/tags.py" -- mkvextrac
 require_cmd python3     "all host-side scripts"                 -- python3 --version
 require_cmd docker      "container runtime"                     -- docker --version
 # inotifywait --help exits 1, so probe via dpkg-query (argv-style: no pipes).
+# shellcheck disable=SC2016  # '${Version}' is dpkg-query's own format string, not a shell expansion
 require_cmd inotifywait "consolidate-watch.service file event source" \
                                                                 -- dpkg-query -W -f='${Version}' inotify-tools
 require_cmd curl        "ad-hoc API probes in shell scripts"    -- curl --version

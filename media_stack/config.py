@@ -14,9 +14,6 @@ TEXT_CODECS: set[str] = {"subrip", "ass", "ssa", "webvtt", "mov_text"}
 ASS_CODECS: frozenset[str] = frozenset({"ass", "ssa"})
 IMAGE_CODECS: set[str] = {"hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"}
 
-# Subtitle tags treated as English. Stricter than lang.ENG_AUDIO_LANGS: an `und` sub is unknown.
-ENG_LANGS: set[str] = {"eng", "en", "english"}
-
 SIDECAR_EXTS: tuple[str, ...] = (".srt", ".ass", ".ssa", ".vtt")
 
 # Suffixes Bazarr etc. write (`<basename>.en.srt`, `.en-cc.srt`), scored as English.

@@ -117,17 +117,20 @@ import signal
 import sys
 import tempfile
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, TypeGuard
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from media_stack.arrlang import ORIGINAL_UNAVAILABLE, original_language_lookup  # noqa: E402
 from media_stack.audio import is_commentary_audio  # noqa: E402
 from media_stack.clients.jellyfin import JellyfinClient  # noqa: E402
-from media_stack.clients.telegram import send as telegram_send  # noqa: E402
+from media_stack.clients.telegram import (  # noqa: E402
+    credentials as telegram_credentials, send as telegram_send,
+)
 from media_stack.envconfig import env_float, env_int  # noqa: E402
 from media_stack.lang import is_english_tag  # noqa: E402
 from media_stack.locking import (  # noqa: E402
@@ -527,7 +530,7 @@ def _is_probability(value: object) -> bool:
     return _finite_number(value) and 0.0 <= value <= 1.0  # type: ignore[operator]
 
 
-def _is_index(value: object) -> bool:
+def _is_index(value: object) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
@@ -783,31 +786,11 @@ def build_alert_message(pending: list[tuple[str, dict]]) -> tuple[str, int]:
     return text, named
 
 
-def _telegram_credentials() -> tuple[str, str]:
-    """`(token, chat_id)`, either possibly empty. Environment wins (both set: `.env` not
-    read); else `TELEGRAM_ENV` (default `~/.claude/channels/telegram/.env`, never this
-    repo's) fills the gaps. A read failure is logged and fails soft."""
-    token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-    chat = os.environ.get("TELEGRAM_CHAT_ID", "")
-    if token and chat:
-        return token, chat
-    env_path = None
-    try:
-        env_path = Path(os.environ.get("TELEGRAM_ENV")
-                        or Path.home() / ".claude" / "channels" / "telegram" / ".env")
-        vals = load_env_file(env_path)
-    except Exception as exc:
-        log(f"notify: could not read the Telegram .env ({env_path}): "
-            f"{type(exc).__name__}: {exc}")
-        return token, chat
-    return token or vals.get("TELEGRAM_BOT_TOKEN", ""), chat or vals.get("TELEGRAM_CHAT_ID", "")
-
-
 def _notify(message: str) -> str | None:
     """Send `message`: `None` on success, else why not. Only the exception TYPE is reported
     (a message could carry the token)."""
     try:
-        token, chat = _telegram_credentials()
+        token, chat = telegram_credentials(log)
         if not token or not chat:
             return "no Telegram credentials"
         if telegram_send(token, chat, _clean_text(message)):
@@ -950,6 +933,12 @@ def _check_candidates(candidates: list[Path], cfg: Config) -> int:
 
 
 def main() -> int:
+    # Closing the lock file drops the flock, so it stays held until main() returns.
+    with ExitStack() as held:
+        return _main(held)
+
+
+def _main(held: ExitStack) -> int:
     signal.signal(signal.SIGTERM, _handle_sigterm)
 
     ap = argparse.ArgumentParser(
@@ -968,7 +957,6 @@ def main() -> int:
     global _LOG_TO_STDERR
     _LOG_TO_STDERR = bool(args.path)
 
-    lock_fp = None
     if not args.dry_run:
         ensure_var_dirs()
         lock_fp = acquire_singleton_lock(LOCK_FILE)
@@ -979,6 +967,7 @@ def main() -> int:
                     "reason": "another audio-lang-check run holds the lock"}, indent=2))
                 return EXIT_BUSY
             return 0  # cron: another instance is running; exit quietly, not an error
+        held.callback(lock_fp.close)
 
     env = {**load_env_file(MEDIA_STACK_ROOT / ".env"), **os.environ}
     cfg = load_config(env)

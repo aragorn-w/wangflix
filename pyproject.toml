@@ -49,11 +49,16 @@ ignore = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+# A leaked file or response (e.g. an unclosed lock file) fails the suite instead of passing quietly.
+filterwarnings = [
+    "error::ResourceWarning",
+    "error::pytest.PytestUnraisableExceptionWarning",
+]
 
 [tool.mypy]
-# Permissive baseline scoped to the package first (codex: "ratchet
-# media_stack/ first"). No disallow_untyped_defs / strict yet.
+# Permissive baseline over the whole repo: the package, the tests and the root scripts
+# (`*.py`). No disallow_untyped_defs / strict yet.
 python_version = "3.14"
-files = ["media_stack"]
+files = ["media_stack", "tests", "*.py"]
 ignore_missing_imports = true
 warn_unused_ignores = true

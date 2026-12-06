@@ -4,7 +4,6 @@ A bug in its branches writes a wrong listen port into qBittorrent.  Docker and
 qBittorrent are mocked.
 """
 
-import importlib.util
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -13,11 +12,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-_spec = importlib.util.spec_from_file_location(
-    "sync_forwarded_port",
-    Path(__file__).resolve().parent.parent / "sync-forwarded-port.py")
-sfp = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(sfp)
+from tests._scripts import load_script
+
+sfp = load_script("sync-forwarded-port.py", "sync_forwarded_port")
 
 
 def _docker(stdout="", rc=0):

@@ -7,7 +7,6 @@ are false-positive guards.
 Isolation: `os.environ` is patched with clear=True so an ambient UNAIRED_GRACE_HOURS
 cannot change a verdict; the module writes no log file; Sonarr is a mocked ArrClient.
 """
-import importlib.util
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -18,10 +17,10 @@ import requests
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
-_spec = importlib.util.spec_from_file_location(
-    "unaired_guard", str(PROJECT_ROOT / "unaired-guard.py"))
-ug = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(ug)
+
+from tests._scripts import load_script
+
+ug = load_script("unaired-guard.py", "unaired_guard")
 
 NOW = datetime.now(timezone.utc)
 AIRED = -timedelta(days=3)

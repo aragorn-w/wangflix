@@ -158,7 +158,7 @@ REPORT-ONLY drift check of the Shield TV units against `ops/shield/profile.json`
 ## Validation
 
 - Probes: `bash healthcheck.sh` (exit 0/1/2; `--verbose`, `--json`; `outcome:audio unnormalized=N` WARNs on state entries with `normalized: False` whose file still exists); `bash preflight.sh` (dependencies; at install and after host upgrades); `bash ops/audit.sh` (live cron + systemd vs `ops/` snapshots; fails on drift); `docker exec gluetun wget -qO- https://ifconfig.co` (VPN egress, must NOT be the host IP); `tail -20 var/log/stall_killer.log`.
-- **Python** (from the repo root; `uv run` uses `.venv`): syntax `uv run python -c "import ast; ast.parse(open('FILE').read())"`; `uv run pytest` (all must pass); `uv run ruff check .` and `uv run mypy` (`pyproject.toml`; must stay clean); smoke `uv run ./FILE --help` or `--dry-run`.
+- **Python** (from the repo root; `uv run` uses `.venv`): syntax `uv run python -c "import ast; ast.parse(open('FILE').read())"`; `uv run pytest` (all must pass); `uv run ruff check .` and `uv run mypy` (`pyproject.toml`; covers the package, the root scripts and the tests; must stay clean); smoke `uv run ./FILE --help` or `--dry-run`.
 - **Shell:** `bash -n FILE`; `shellcheck FILE` if installed. **Compose:** `docker compose config`, `docker compose up -d <svc>`, `bash healthcheck.sh`.
 - **Cron / systemd:** update the live state AND the snapshot under `ops/`, then `bash ops/audit.sh`.
 - **Pipeline runs:** before sweeping, `uv run ./consolidate-subs.py --dry-run <one-file.mkv>`, eyeball the plan, then run for real on that one file.

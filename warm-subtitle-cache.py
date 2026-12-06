@@ -32,6 +32,7 @@ import os
 import signal
 import sys
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, NamedTuple
@@ -164,6 +165,12 @@ def run(targets: list[Target], jf: JellyfinClient, fetch_jf: JellyfinClient, key
 
 
 def main() -> int:
+    # Closing the lock file drops the flock, so it stays held until main() returns.
+    with ExitStack() as held:
+        return _main(held)
+
+
+def _main(held: ExitStack) -> int:
     signal.signal(signal.SIGTERM, _handle_sigterm)
 
     ap = argparse.ArgumentParser(
@@ -176,13 +183,13 @@ def main() -> int:
                     help="stop after N fetches (smoke tests)")
     args = ap.parse_args()
 
-    lock_fp = None
     if not args.dry_run:
         ensure_var_dirs()
         lock_fp = acquire_singleton_lock(LOCK_FILE)
         if lock_fp is None:
             log("another run holds the lock; exiting")
             return 0
+        held.callback(lock_fp.close)
 
     env = {**load_env_file(MEDIA_STACK_ROOT / ".env"), **os.environ}
     key = env.get("JELLYFIN_API_KEY", "")
