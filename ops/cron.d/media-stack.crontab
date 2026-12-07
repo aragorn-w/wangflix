@@ -43,6 +43,12 @@ PATH=$HOME/media-stack/.venv/bin:/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin
 # removed leftover via the API.
 50 4 * * * python3 $HOME/media-stack/tv-dedupe.py --apply --notify >> $HOME/media-stack/var/log/tv-dedupe.log 2>&1
 
+# Remount media disks that dropped off the bus (a USB power cut) and nobody remounted: mergerfs
+# otherwise serves an empty branch and playback fails.  Targets come from the fstab entry for
+# MEDIA_ROOT; a disk that stays down 10 minutes pages Telegram once (and once more when back).
+# Cheap mountpoint probes only, so it deliberately shares minutes with the heavier jobs.
+*/2 * * * * $HOME/media-stack/ops/remount-media-disks.sh >> $HOME/media-stack/var/log/remount-media-disks.log 2>&1
+
 # Hourly aggregate healthcheck; healthcheck-alert.sh records a non-zero exit (FAIL=1,
 # WARN=2) to var/log/healthcheck-issues.log.
 0 * * * * $HOME/media-stack/ops/healthcheck-alert.sh >> $HOME/media-stack/var/log/healthcheck.log 2>&1

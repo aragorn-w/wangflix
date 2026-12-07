@@ -9,6 +9,7 @@ Tracks live system orchestration (cron, systemd, logrotate) so the repo is the s
 - `logrotate.d/media-stack`: `var/log/*.log` rotation, rendered by `install.sh` into `/etc/logrotate.d/media-stack`.
 - `shield/profile.json`: desired state read by `shield-check.py` (report-only; nothing applies it). No addresses (those come from `SHIELD_DEVICES` in `.env`); device-specific settings are deliberately left out so the check never flags them.
 - `gluetun/auth-config.toml`: grants the one read-only control-server route `sync-forwarded-port.py` uses.
+- `remount-media-disks.sh`: cron job (every 2 minutes) that remounts media disks which dropped off the bus, from the fstab entry for `MEDIA_ROOT` (mergerfs branches, then the pool). Never mounts over a non-empty bare mountpoint; pages Telegram only after `REMOUNT_PAGE_AFTER_S` (default 600) of failed retries. Before unmounting a disk for maintenance: `touch "$VAR_RUN/remount-media-disks.inhibit"`, then `flock "$VAR_RUN/remount-media-disks.lock" true` (waits for an in-flight run); the job does nothing until the file is removed. Mounting needs passwordless `sudo` for the cron user.
 - `install.sh`: placeholder renderer + installer; skips host-specific units (`realtek-fix.service`) unless `INCLUDE_HOST_SPECIFIC=1`.
 - `audit.sh`: diffs live cron, systemd and logrotate against these snapshots. Exit `0` clean; `1` drift; `2` warning-only (a mode-640 unit body can't be read, e.g. `realtek-fix.service`: expected, informational; `healthcheck.sh` shows it as a warning).
 
