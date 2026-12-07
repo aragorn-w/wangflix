@@ -71,6 +71,6 @@ def acquire_singleton_lock(lock_path: Path) -> IO[str] | None:
     return lock_fp
 
 
-def handle_sigterm(signum: int, frame: object) -> None:
+def handle_sigterm(signum: int, _frame: object) -> None:
     """SystemExit on SIGTERM so `finally` blocks run (else child processes are orphaned)."""
     raise SystemExit(128 + signum)

@@ -50,7 +50,7 @@ from media_stack.mux import (  # noqa: E402
 from media_stack.loudness import normalize_budget_s  # noqa: E402
 from media_stack.clients.jellyfin import JellyfinClient  # noqa: E402
 from media_stack.playback import is_playing_or_unknown  # noqa: E402
-from media_stack.locking import acquire_file_lock  # noqa: E402
+from media_stack.locking import acquire_file_lock, handle_sigterm  # noqa: E402
 from media_stack.tags import set_consolidated_tag  # noqa: E402
 from media_stack import sublang, subverify  # noqa: E402
 from media_stack.subverify import (  # noqa: E402
@@ -217,10 +217,6 @@ def _kill_process_group(proc: subprocess.Popen, grace_s: float = 15.0) -> None:
         pass
 
 
-def _raise_on_sigterm(signum, frame) -> None:
-    raise SystemExit(128 + signum)
-
-
 def _normalize_audio_inline(path: Path, locked_path: Path | None = None) -> bool:
     """Run normalize-audio.py in a subprocess (its process pool and locks must not mix with
     ours). `locked_path` becomes NORMALIZE_INHERIT_LOCK_PATH so the child inherits our lock.
@@ -241,7 +237,7 @@ def _normalize_audio_inline(path: Path, locked_path: Path | None = None) -> bool
     try:
         proc = None
         try:   # else SIGTERM to us leaves the child (own session) running
-            previous = signal.signal(signal.SIGTERM, _raise_on_sigterm)
+            previous = signal.signal(signal.SIGTERM, handle_sigterm)
         except ValueError:   # not the main thread
             previous = None
         try:
