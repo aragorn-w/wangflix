@@ -21,9 +21,13 @@
 # in-flight run to finish), then unmount. While the inhibit file exists the job does nothing (no
 # mounts, no pages) and logs one line when it first notices it. Remove the file when done.
 #
-# `mount`, `find` and `mountpoint` run under `timeout` (120 s, 60 s, 30 s), so a hang that can be
-# interrupted cannot hold the lock forever; a timeout counts as a failure. A mountpoint probe that
-# timed out is never followed by a mount attempt: the incident just continues.
+# `mount`, `find`, `mountpoint` and the two fstab lookups for MEDIA_ROOT run under `timeout`
+# (120 s, 60 s, 30 s, 30 s), so a hang that can be interrupted cannot hold the lock forever; a
+# timeout counts as a failure. A fstab lookup that timed out ends the run with exit 1 (the next
+# cron run retries). Only `mountpoint` exiting 32 (util-linux: not a mountpoint) means "not
+# mounted". A probe that timed out, or exited with any other non-zero status (1: bad invocation,
+# permissions, a missing path or a system error), leaves the state unknown: it is never followed
+# by a mount attempt, and the incident just continues.
 #
 # A run where every target is mounted prints nothing. Output goes to stdout (cron appends it to
 # var/log/remount-media-disks.log). Exit 0, or 1 when a target is still unmounted after this run.
@@ -32,6 +36,8 @@
 #   REMOUNT_FSTAB            alternative fstab file (findmnt --tab-file)
 #   REMOUNT_PAGE_AFTER_S     seconds unmounted before the one page (default 600)
 #   REMOUNT_PROBE_TIMEOUT_S  timeout in seconds for each `mountpoint` probe (default 30)
+#   REMOUNT_FSTAB_TIMEOUT_S  timeout in seconds for each fstab lookup for MEDIA_ROOT (default 30,
+#                            positive integers only)
 #   REMOUNT_PYTHON           python used for the Telegram helper (default <repo>/.venv/bin/python)
 
 set -uo pipefail
@@ -47,6 +53,8 @@ STATE_DIR="$VAR_RUN/remount-media-disks"
 INHIBIT="$VAR_RUN/remount-media-disks.inhibit"
 PROBE_TIMEOUT_S="${REMOUNT_PROBE_TIMEOUT_S:-30}"
 [[ $PROBE_TIMEOUT_S =~ ^[0-9]+$ ]] || PROBE_TIMEOUT_S=30
+FSTAB_TIMEOUT_S="${REMOUNT_FSTAB_TIMEOUT_S:-30}"
+[[ $FSTAB_TIMEOUT_S =~ ^[1-9][0-9]*$ ]] || FSTAB_TIMEOUT_S=30
 HOST=$(hostname -s 2>/dev/null || echo unknown)
 
 tab=()
@@ -147,8 +155,10 @@ note_mounted() {
 
 unmounted=0
 
-# 0 mounted, 124 the probe timed out (state unknown), anything else not mounted. timeout -k
-# exits 137 when it had to SIGKILL the probe: that is a timeout too, never "not mounted".
+# 0 mounted, 32 not a mountpoint (the only "not mounted"), 124 the probe timed out, anything else
+# (util-linux exits 1 for bad usage, permissions, a missing path or a system error) failed: in
+# both of the last two cases the state is unknown. timeout -k exits 137 when it had to SIGKILL
+# the probe: that is a timeout too, never "not mounted".
 probe_mounted() {
   local rc
   timeout -k 5 "$PROBE_TIMEOUT_S" mountpoint -q -- "$1"
@@ -208,12 +218,16 @@ handle_target() {
   load_state "$t"
   if [[ -z $since ]]; then
     since=$now paged=0 last_err=""
-    (( prc == 124 )) || log "$t: not mounted"
+    (( prc == 32 )) && log "$t: not mounted"
   fi
 
-  if (( prc == 124 )); then
+  if (( prc != 32 )); then
     # Not known to be unmounted: never try to mount on top of a possibly mounted target.
-    last_err="mountpoint check timed out"
+    if (( prc == 124 )); then
+      last_err="mountpoint check timed out"
+    else
+      last_err="mountpoint check failed (exited $prc)"
+    fi
     log "$t: $last_err"
   elif attempt_remount "$t"; then
     note_mounted "$t"
@@ -233,11 +247,27 @@ handle_target() {
 }
 
 # Targets: the mergerfs branches (SOURCE split on ':', mode suffix dropped), then MEDIA_ROOT.
+# These lookups canonicalize MEDIA_ROOT (it may be a symlink or alias of the fstab target), which
+# can stat into a hung disk, so they run under `timeout` while the singleton lock is held.
+fstab_lookup() {
+  timeout -k 5 "$FSTAB_TIMEOUT_S" findmnt --fstab "${tab[@]}" -n -o "$1" --mountpoint "$MEDIA_ROOT" 2> /dev/null
+}
+
+abort_fstab_timeout() {
+  log "fstab lookup for MEDIA_ROOT timed out"
+  exit 1
+}
+
 fstype="" fstab_source=""
-read -r fstype fstab_source < <(findmnt --fstab "${tab[@]}" -n -o FSTYPE,SOURCE --mountpoint "$MEDIA_ROOT" 2> /dev/null)
+fstab_line=$(fstab_lookup FSTYPE,SOURCE)
+rc=$?
+(( rc == 124 || rc == 137 )) && abort_fstab_timeout
+read -r fstype fstab_source <<< "$fstab_line"
 # The pool target as fstab spells it (MEDIA_ROOT may be a symlink or alias of it), so the exact
 # per-target fstab check in handle_target matches.
-pool_target=$(findmnt --fstab "${tab[@]}" -n -o TARGET --mountpoint "$MEDIA_ROOT" 2> /dev/null)
+pool_target=$(fstab_lookup TARGET)
+rc=$?
+(( rc == 124 || rc == 137 )) && abort_fstab_timeout
 [[ -n $pool_target ]] || pool_target="$MEDIA_ROOT"
 targets=()
 if [[ $fstype == *mergerfs* ]]; then

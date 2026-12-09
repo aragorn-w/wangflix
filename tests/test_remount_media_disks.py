@@ -44,7 +44,11 @@ _SHIMS = {
         'key=$(printf %s "$p" | md5sum | cut -d" " -f1)\n'
         # a probe that hangs (exec, so the timeout kills the sleep itself and not just a wrapper)
         '[ -e "$FAKE/hang/$key" ] && exec sleep 30\n'
-        '[ -e "$FAKE/mounted/$key" ]\n'
+        # util-linux: 1 is a failure (usage, permissions, a missing path, a system error)
+        '[ -e "$FAKE/probe-rc/$key" ] && exit "$(cat "$FAKE/probe-rc/$key")"\n'
+        # util-linux: 0 is a mountpoint, 32 is "not a mountpoint"
+        '[ -e "$FAKE/mounted/$key" ] && exit 0\n'
+        'exit 32\n'
     ),
     "hostname": "#!/bin/bash\necho testhost\n",
     "find": (
@@ -79,7 +83,8 @@ def send(token, chat, text, *, timeout=30):
 
 _CONTROL_VARS = (
     "MEDIA_STACK_ROOT", "MEDIA_ROOT", "VAR_DIR", "VAR_LOG", "VAR_RUN", "VAR_STATE", "VAR_REVIEWS",
-    "REMOUNT_FSTAB", "REMOUNT_PAGE_AFTER_S", "REMOUNT_PYTHON", "PYTHONPATH",
+    "REMOUNT_FSTAB", "REMOUNT_PAGE_AFTER_S", "REMOUNT_FSTAB_TIMEOUT_S", "REMOUNT_PYTHON",
+    "PYTHONPATH",
     "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TELEGRAM_ENV",
 )
 
@@ -99,7 +104,7 @@ class World:
         self.pool = tmp_path / "mnt" / "pool"
         for d in (self.d1, self.d2, self.d3, self.pool):
             d.mkdir(parents=True)
-        for sub in ("mounted", "fail", "noop", "hang"):
+        for sub in ("mounted", "fail", "noop", "hang", "probe-rc"):
             (self.fake / sub).mkdir(parents=True)
         (self.root / "ops").mkdir(parents=True)
         (self.root / "lib").mkdir()
@@ -157,6 +162,13 @@ class World:
 
     def hang_probe(self, p):
         (self.fake / "hang" / _key(p)).touch()
+
+    def fail_probe(self, p, rc=1):
+        """Make the `mountpoint` probe of p exit rc, as it does on a failure (never 0 or 32)."""
+        (self.fake / "probe-rc" / _key(p)).write_text(f"{rc}\n")
+
+    def heal_probe(self, p):
+        (self.fake / "probe-rc" / _key(p)).unlink()
 
     # observations ---------------------------------------------------------------------------
     def _lines(self, name):
@@ -485,6 +497,31 @@ def test_a_hung_mountpoint_probe_is_a_failure_and_never_followed_by_a_mount(w):
     assert w.calls == []
 
 
+@pytest.mark.parametrize("rc", [1, 2])
+def test_a_failing_mountpoint_probe_is_an_unknown_state_never_followed_by_a_mount(w, rc):
+    w.mount(w.d1, w.pool)
+    w.fail_probe(w.d2, rc)  # not 32: the probe itself failed, so d2 may well be mounted
+    r = w.run()
+    assert r.returncode == 1
+    assert w.calls == []  # neither the emptiness check nor a mount
+    assert f"{w.d2}: mountpoint check failed (exited {rc})" in r.stdout
+    assert "not mounted" not in r.stdout
+    assert w.state_lines(w.d2)[2] == f"mountpoint check failed (exited {rc})"
+    assert w.attempts == []  # under the threshold
+    w.run(REMOUNT_PAGE_AFTER_S="0")
+    w.run(REMOUNT_PAGE_AFTER_S="0")
+    assert len(w.sent) == 1 and f"mountpoint check failed (exited {rc})" in w.sent[0]
+    assert w.state_lines(w.d2)[1] == "1"
+    assert w.calls == []
+    # the probe works again and reports "not a mountpoint" (32): now the remount goes ahead
+    w.heal_probe(w.d2)
+    r = w.run()
+    assert r.returncode == 0, r.stdout
+    assert w.mount_calls == [f"sudo -n mount {w.d2}"]
+    assert w.sent[1:] == [f"testhost: media disk {w.d2} is mounted again."]
+    assert not w.state(w.d2).exists()
+
+
 def test_the_inhibit_file_stops_everything_and_is_noticed_once(w):
     inhibit = w.root / "var" / "run" / "remount-media-disks.inhibit"
     inhibit.parent.mkdir(parents=True)
@@ -507,6 +544,40 @@ def test_the_inhibit_file_stops_everything_and_is_noticed_once(w):
     inhibit.touch()
     assert "inhibited" in w.run().stdout  # a new inhibit is noticed again
     assert len(w.mount_calls) == 1
+
+
+@pytest.mark.parametrize("columns", ["FSTYPE,SOURCE", "TARGET"])
+def test_a_hung_fstab_lookup_for_media_root_ends_the_run_and_frees_the_lock(w, columns):
+    # Only the two lookups that canonicalize MEDIA_ROOT can hang (the per-target check in
+    # handle_target uses --nocanonicalize); every other findmnt call reaches the real one.
+    shim = w.bin / "findmnt"
+    shim.write_text(
+        '#!/bin/bash\n'
+        'prev=""\n'
+        'for a in "$@"; do\n'
+        '  [ "$prev" = -o ] && [ "$a" = "$HANG_COLUMNS" ] && exec sleep 60\n'
+        '  prev=$a\n'
+        'done\n'
+        'exec /usr/bin/findmnt "$@"\n'
+    )
+    shim.chmod(0o755)
+    start = time.monotonic()
+    r = w.run(REMOUNT_FSTAB_TIMEOUT_S="1", HANG_COLUMNS=columns)
+    assert time.monotonic() - start < 40
+    assert r.returncode == 1
+    assert [ln.split(" remount-media-disks: ", 1)[1] for ln in r.stdout.splitlines()] == [
+        "fstab lookup for MEDIA_ROOT timed out"]
+    assert w.calls == [] and w.attempts == []  # nothing else was done
+    assert not w.state_dir.exists()
+    # the lock is free (a leftover child would keep fd 9 and with it the lock)
+    with open(w.root / "var" / "run" / "remount-media-disks.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    # the next cron run retries from scratch
+    shim.unlink()
+    r = w.run()
+    assert r.returncode == 0, r.stdout
+    assert w.mount_calls == [f"sudo -n mount {w.d1}", f"sudo -n mount {w.d2}",
+                             f"sudo -n mount {w.pool}"]
 
 
 def test_state_files_of_look_alike_paths_do_not_collide(w):
