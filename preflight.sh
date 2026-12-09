@@ -86,6 +86,7 @@ fi
 require_cmd subliminal "sub fallback chain in media_stack/subtitles.py" -- subliminal --version
 require_cmd ffsubsync  "consolidate-subs.py timing sync"     -- ffsubsync --version
 
+optional_cmd ssh "remote ASR dispatcher over SSH (ASR_REMOTE_HOST)" -- ssh -V
 optional_cmd nvidia-smi "NVIDIA driver + GPU presence (used by Jellyfin HW transcode)" \
                                                              -- nvidia-smi --query-gpu=name --format=csv,noheader
 

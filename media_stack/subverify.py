@@ -6,6 +6,11 @@ recognition on a window of the file's own English audio and compares it with the
 candidate (`overlap()`); `media_stack.sublang` catches the language case, this catches
 the wrong-episode case. `faster_whisper` is imported lazily.
 
+Whole-file transcription (`transcribe_to_srt`) tries, in order: a remote ASR dispatcher over
+SSH (`ASR_REMOTE_HOST`), local Cohere Transcribe 2 Nano on CPU (`ASR_LOCAL_MODEL`; `torch` and
+`transformers` are imported lazily, only here), then faster-whisper. The window checks
+(`asr_window`, `detect_language`) stay on faster-whisper.
+
 Playback-aware extraction: `_extract_wav` calls an optional `should_abort` before
 spawning ffmpeg and every `_ABORT_POLL_S` while it runs; on a hit it kills ffmpeg,
 deletes the partial wav and raises `ExtractionInterrupted` (caller waits, retries).
@@ -16,8 +21,9 @@ external wall-clock timeout. The child builds its own Jellyfin gate from the par
 `JELLYFIN_URL`/`JELLYFIN_API_KEY` (a missing key is never "idle"). `SUB_FALLBACK_MAX_WAIT_MIN`
 is the candidate's REMAINING cumulative allowance, checked after every poll. On every exit
 the seconds spent waiting go to `CHILD_PLAYBACK_WAIT_REPORT_FILENAME` in `TMPDIR` so the
-parent can deduct them. Exit codes: 0 success (SRT on stdout), 1 failure, 2 playback wait
-exceeded (parent ends the run), 3 no `JELLYFIN_API_KEY`.
+parent can deduct them; a successful run also writes which engine produced the SRT and why
+the earlier tiers were not used to `CHILD_ASR_REPORT_FILENAME`. Exit codes: 0 success (SRT on
+stdout), 1 failure, 2 playback wait exceeded (parent ends the run), 3 no `JELLYFIN_API_KEY`.
 """
 
 from __future__ import annotations
@@ -31,11 +37,16 @@ import sys
 import tempfile
 import time
 import wave
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from media_stack.audio import is_commentary_audio
+from media_stack.envconfig import env_float
 from media_stack.lang import is_english_tag
+
+if TYPE_CHECKING:
+    import numpy as np
 
 # 4+ letters only for `word_ratio`: short function words would inflate overlap.
 _WORD_RE = re.compile(r"[a-z']+")
@@ -48,6 +59,7 @@ _CUE_TIME_RE = re.compile(r"(\d+:\d+:\d+[,.]\d+)\s*-->\s*(\d+:\d+:\d+[,.]\d+)")
 _ABORT_POLL_S = 5
 
 CHILD_PLAYBACK_WAIT_REPORT_FILENAME = "child_playback_wait_spent_s.txt"
+CHILD_ASR_REPORT_FILENAME = "child_asr_report.json"
 
 
 class ExtractionInterrupted(Exception):
@@ -321,24 +333,279 @@ def _segment_words(seg) -> list[_Word]:
     return out
 
 
+# Whole-file transcription tiers: remote dispatcher, local Nano, faster-whisper.
+DEFAULT_ASR_REMOTE_MODEL = "cohere-transcribe-2"
+DEFAULT_ASR_REMOTE_TIMEOUT_MIN = 20.0
+DEFAULT_ASR_LOCAL_MODEL = "CohereLabs/cohere-transcribe-2.0-nano"
+_ASR_REMOTE_TIMEOUT_MIN_LIMIT = 1440.0
+_NOTE_MAX_CHARS = 200
+
+_SAMPLE_RATE = 16000          # what `_extract_wav` writes
+_NANO_WINDOW_S = 120.0        # bounds Nano's memory: peak RSS about 4.9 GB at this size
+_NANO_CUT_SEARCH_S = 5.0      # cuts land in the quietest frame of this much audio before the limit
+_NANO_FRAME = 1600            # 100 ms
+
+
+@dataclass(frozen=True)
+class AsrSettings:
+    """Which whole-file tiers run before faster-whisper. The defaults (no remote host, no Nano
+    model) mean faster-whisper only."""
+    remote_host: str = ""
+    remote_model: str = DEFAULT_ASR_REMOTE_MODEL
+    remote_timeout_s: float = DEFAULT_ASR_REMOTE_TIMEOUT_MIN * 60
+    local_model: str = ""
+
+
+def _asr_settings_from_env(env: dict[str, str]) -> AsrSettings:
+    """`ASR_*` settings. `ASR_LOCAL_MODEL` unset means the default model; set to empty turns Nano off."""
+    local = env.get("ASR_LOCAL_MODEL")
+    timeout_min = env_float(
+        env, "ASR_REMOTE_TIMEOUT_MIN", DEFAULT_ASR_REMOTE_TIMEOUT_MIN,
+        _ASR_REMOTE_TIMEOUT_MIN_LIMIT, log=lambda msg: print(msg, file=sys.stderr))
+    return AsrSettings(
+        remote_host=env.get("ASR_REMOTE_HOST", "").strip(),
+        remote_model=env.get("ASR_REMOTE_MODEL", "").strip() or DEFAULT_ASR_REMOTE_MODEL,
+        remote_timeout_s=timeout_min * 60,
+        local_model=DEFAULT_ASR_LOCAL_MODEL if local is None else local.strip(),
+    )
+
+
+def _short(text: str) -> str:
+    return " ".join(text.split())[:_NOTE_MAX_CHARS]
+
+
+def _usable_srt(text: str) -> str | None:
+    """`text` parsed fully as SRT, then recomposed from the cues that have text and a positive
+    duration (standard ` --> ` timestamps, renumbered); `None` if it does not parse or no cue
+    is left. Callers count cues in the returned text, so it must not be the raw input."""
+    import srt  # lazy, like `_wav_samples`
+    try:
+        kept = [cue for cue in srt.parse(text) if cue.content.strip() and cue.end > cue.start]
+    except (srt.SRTParseError, ValueError, OverflowError):
+        return None
+    return srt.compose(kept) if kept else None
+
+
+_REMOTE_MAX_SRT_BYTES = 8 * 1024 * 1024   # the bound the subtitle content gate applies downstream
+_REMOTE_STDERR_BYTES = 4096
+
+
+def _stdin_consumed(pid: int, size: int) -> bool:
+    """Whether process `pid` has read `size` bytes of its stdin file (`pos` in Linux
+    `/proc/<pid>/fdinfo/0`); `False` when that cannot be read or parsed, so a caller keeps
+    treating the upload as running."""
+    try:
+        with open(f"/proc/{pid}/fdinfo/0", encoding="ascii") as fh:
+            for line in fh:
+                if line.startswith("pos:"):
+                    return int(line.split()[1]) >= size
+    except (OSError, ValueError, IndexError):
+        pass
+    return False
+
+
+def _remote_transcribe(wav: Path, host: str, model: str, timeout_s: float,
+                       should_abort: Callable[[], bool] | None = None
+                       ) -> tuple[str | None, str]:
+    """Send `wav` to the SSH forced-command dispatcher `host` (`ssh host model=M lang=en`,
+    wav on stdin, SRT on stdout) and return `(srt, note)`: the SRT recomposed from its usable
+    cues (`_usable_srt`). `srt` is `None` whenever the result is not usable (non-zero exit,
+    timeout, ssh failure, output over `_REMOTE_MAX_SRT_BYTES` or not a parseable SRT with a
+    usable cue, or `should_abort` firing before or during the upload, which shares the uplink
+    with Jellyfin); the caller then transcribes locally. Once ssh has read the whole wav
+    (`_stdin_consumed`) playback no longer aborts the remote computation. Exit 75 means
+    paused or no idle GPU."""
+    if should_abort is not None and should_abort():
+        return None, "playback active"
+    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+           "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=4",
+           "--", host, f"model={model}", "lang=en"]
+    temps: list[Path] = []
+    proc: subprocess.Popen | None = None
+    try:
+        for suffix in (".srt", ".err"):
+            fd, name = tempfile.mkstemp(suffix=suffix, prefix="subverify_remote_", dir=wav.parent)
+            os.close(fd)
+            temps.append(Path(name))
+        out_path, err_path = temps
+        try:
+            with open(wav, "rb") as stdin, open(out_path, "wb") as out_fh, \
+                    open(err_path, "wb") as err_fh:
+                wav_size = os.fstat(stdin.fileno()).st_size
+                proc = subprocess.Popen(cmd, stdin=stdin, stdout=out_fh, stderr=err_fh)
+        except OSError as exc:
+            return None, _short(f"ssh failed to start: {exc}")
+        uploaded = False
+        deadline = time.monotonic() + timeout_s
+        while True:
+            try:
+                rc = proc.wait(timeout=max(0.0, min(_ABORT_POLL_S, deadline - time.monotonic())))
+                break
+            except subprocess.TimeoutExpired:
+                if out_path.stat().st_size > _REMOTE_MAX_SRT_BYTES:
+                    return None, "output over 8 MiB"
+                if time.monotonic() >= deadline:
+                    return None, f"timeout after {timeout_s:g}s"
+                if should_abort is not None and not uploaded:
+                    uploaded = _stdin_consumed(proc.pid, wav_size)
+                    if not uploaded and should_abort():
+                        # Re-read: the upload may have finished (or ssh exited) during the
+                        # playback request.
+                        uploaded = proc.poll() is not None or _stdin_consumed(proc.pid, wav_size)
+                        if not uploaded:
+                            return None, "aborted: playback started"
+        if rc != 0:
+            with open(err_path, "rb") as err_in:
+                err_text = err_in.read(_REMOTE_STDERR_BYTES).decode(errors="replace")
+            lines = [ln.strip() for ln in err_text.splitlines() if ln.strip()]
+            return None, _short(f"rc {rc}: {lines[0]}") if lines else f"rc {rc}"
+        if out_path.stat().st_size > _REMOTE_MAX_SRT_BYTES:
+            return None, "output over 8 MiB"
+        usable = _usable_srt(out_path.read_text(encoding="utf-8", errors="replace"))
+        if usable is None:
+            return None, "rc 0 but output is not a usable SRT"
+        return usable, "ok"
+    finally:
+        if proc is not None:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+        for path in temps:
+            path.unlink(missing_ok=True)
+
+
+def _nano_windows(samples: np.ndarray, window_s: float = _NANO_WINDOW_S,
+                  search_s: float = _NANO_CUT_SEARCH_S) -> list[tuple[int, int]]:
+    """Contiguous `(start, end)` sample ranges of at most `window_s` seconds. Each cut sits at
+    the centre of the quietest 100 ms frame (lowest mean square) within `search_s` before the
+    limit, so a window rarely ends mid-word; the last runs to the end."""
+    import numpy as np  # lazy, like `_wav_samples`
+    step = int(window_s * _SAMPLE_RATE)
+    search = int(search_s * _SAMPLE_RATE)
+    n = len(samples)
+    pos = 0
+    out: list[tuple[int, int]] = []
+    while n - pos > step:
+        lo, hi = pos + step - search, pos + step
+        frames = samples[lo:hi][: (hi - lo) // _NANO_FRAME * _NANO_FRAME].reshape(-1, _NANO_FRAME)
+        quietest = int(np.argmin((frames * frames).mean(axis=1)))
+        cut = lo + quietest * _NANO_FRAME + _NANO_FRAME // 2
+        out.append((pos, cut))
+        pos = cut
+    if n > pos:
+        out.append((pos, n))
+    return out
+
+
+_NANO_CACHE: dict[str, tuple[Any, Any]] = {}
+
+
+def _get_nano(model_id: str) -> tuple[Any, Any]:
+    """Cached `(processor, model)` by model id; loading is expensive."""
+    cached = _NANO_CACHE.get(model_id)
+    if cached is not None:
+        return cached
+    import torch  # lazy: only the Nano tier needs torch and transformers
+    from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+    pair = (AutoProcessor.from_pretrained(model_id),
+            AutoModelForSpeechSeq2Seq.from_pretrained(model_id, dtype=torch.float32).eval())
+    _NANO_CACHE[model_id] = pair
+    return pair
+
+
+def _nano_words(samples: np.ndarray, model_id: str, threads: int) -> list[_Word]:
+    """Timed words from Cohere Transcribe 2 Nano on CPU, one `_nano_windows` window at a time."""
+    import torch
+    torch.set_num_threads(threads)
+    proc, model = _get_nano(model_id)
+    words: list[_Word] = []
+    for start, end in _nano_windows(samples):
+        inputs = proc.apply_transcription_request(
+            samples[start:end], language="en", transcript_mode="clean",
+        ).to(model.device, dtype=model.dtype)
+        with torch.inference_mode():
+            out = model.generate(
+                **{k: v for k, v in inputs.items() if k != "audio_chunk_index"},
+                return_alignment_logits=True)
+        text = proc.decode(out.sequences, skip_special_tokens=True)
+        aligned = proc.align_word_timestamps(
+            text, out.alignment_logits, inputs["attention_mask"], language="en",
+            audio_chunk_index=inputs["audio_chunk_index"])
+        if isinstance(aligned, list):
+            aligned = aligned[0]
+        offset = start / _SAMPLE_RATE
+        for chunk in aligned["chunks"]:
+            first, last = chunk["timestamp"]
+            words.append((chunk["text"], first + offset,
+                          (first if last is None else last) + offset))
+    return words
+
+
+def _whisper_words(samples: np.ndarray, model: str, threads: int) -> list[_Word]:
+    """Timed words from faster-whisper (the last-resort tier)."""
+    whisper = _get_model(model, threads)
+    segments, _ = whisper.transcribe(
+        samples, language="en", vad_filter=True,
+        condition_on_previous_text=False,
+        initial_prompt=_WHISPER_INITIAL_PROMPT, word_timestamps=True,
+    )
+    words: list[_Word] = []
+    for seg in segments:
+        words.extend(_segment_words(seg))
+    return words
+
+
+def _srt_from_words(words: list[_Word]) -> str:
+    return "\n".join(
+        f"{n}\n{_srt_timestamp(start)} --> {_srt_timestamp(end)}\n{text}\n"
+        for n, (start, end, text) in enumerate(_build_cues(words), 1)
+    )
+
+
 def transcribe_to_srt(video: Path, audio_index: int, model: str, threads: int, *,
-                       should_abort: Callable[[], bool] | None = None) -> str:
-    """Whole-stream transcription as an SRT document. Slow: run via CLI mode."""
+                      should_abort: Callable[[], bool] | None = None,
+                      asr: AsrSettings | None = None,
+                      report: dict[str, str] | None = None) -> str:
+    """Whole-stream transcription as an SRT document. Slow: run via CLI mode.
+
+    Tiers, each falling through to the next: the remote dispatcher (its SRT, recomposed
+    from the usable cues), local Nano (`asr.local_model`), faster-whisper (`model`). A Nano failure of any kind
+    is recorded, not raised. `report` is filled with `engine`, `remote` and `nano`: what
+    produced the result and why the earlier tiers did not."""
+    asr = asr or AsrSettings()
+    report = report if report is not None else {}
+    report.clear()
     wav = _extract_wav(video, audio_index, None, None, should_abort=should_abort)
     try:
-        whisper = _get_model(model, threads)
-        segments, _ = whisper.transcribe(
-            _wav_samples(wav), language="en", vad_filter=True,
-            condition_on_previous_text=False,
-            initial_prompt=_WHISPER_INITIAL_PROMPT, word_timestamps=True,
-        )
-        words: list[_Word] = []
-        for seg in segments:
-            words.extend(_segment_words(seg))
-        return "\n".join(
-            f"{n}\n{_srt_timestamp(start)} --> {_srt_timestamp(end)}\n{text}\n"
-            for n, (start, end, text) in enumerate(_build_cues(words), 1)
-        )
+        if asr.remote_host:
+            srt, report["remote"] = _remote_transcribe(
+                wav, asr.remote_host, asr.remote_model, asr.remote_timeout_s, should_abort)
+            if srt is not None:
+                report["engine"] = f"remote:{asr.remote_model}"
+                report["nano"] = "not tried"
+                return srt
+        else:
+            report["remote"] = "not configured"
+        samples = _wav_samples(wav)
+        words: list[_Word] | None = None
+        if asr.local_model:
+            try:
+                nano = _nano_words(samples, asr.local_model, threads)
+            except Exception as exc:
+                report["nano"] = _short(f"{type(exc).__name__}: {exc}")
+            else:
+                if nano:
+                    words = nano
+                    report["engine"] = f"nano:{asr.local_model}"
+                    report["nano"] = "ok"
+                else:
+                    report["nano"] = "no words"
+        else:
+            report["nano"] = "not configured"
+        if words is None:
+            words = _whisper_words(samples, model, threads)
+            report["engine"] = f"whisper:{model}"
+        return _srt_from_words(words)
     finally:
         wav.unlink(missing_ok=True)
 
@@ -623,6 +890,8 @@ def _cli_transcribe(argv: list[str]) -> int:
                       f"finite, non-negative number <= {max_wait_min_limit:g}; "
                       f"using default 30", file=sys.stderr)
     jellyfin = JellyfinClient(jellyfin_url)
+    asr = _asr_settings_from_env(env)
+    asr_report: dict[str, str] = {}
 
     def _busy() -> bool:
         sessions = jellyfin.now_playing_sessions(jellyfin_key)
@@ -641,11 +910,20 @@ def _cli_transcribe(argv: list[str]) -> int:
         except OSError:
             pass
 
+    def _write_asr_report() -> None:
+        if not workdir:
+            return
+        try:
+            (Path(workdir) / CHILD_ASR_REPORT_FILENAME).write_text(json.dumps(asr_report))
+        except OSError:
+            pass
+
     try:
         while True:
             try:
                 srt = transcribe_to_srt(Path(ns.video), ns.audio_index, ns.model, ns.threads,
-                                        should_abort=_busy)
+                                        should_abort=_busy, asr=asr, report=asr_report)
+                _write_asr_report()
                 sys.stdout.write(srt)
                 return 0
             except ExtractionInterrupted:

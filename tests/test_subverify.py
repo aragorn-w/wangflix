@@ -5,16 +5,20 @@ and (in CLI-mode tests) `JellyfinClient` are mocked.
 """
 
 import itertools
+import json
+import os
 import subprocess
 import sys
+import time
 import wave
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 import pytest
+import srt as srt_lib
 
 from media_stack import subverify as sv
 from tests._scripts import load_script
@@ -498,6 +502,498 @@ def test_wav_is_cleaned_up_even_when_transcription_raises(tmp_path, call):
     assert not wav.exists()
 
 
+# --- _nano_windows: where the local model's audio is cut --------------
+
+def _noise(seconds: float, seed: int = 0):
+    return (np.random.default_rng(seed).standard_normal(int(seconds * 16000)) * 0.1).astype(np.float32)
+
+
+def _assert_valid_windows(windows, n, limit):
+    assert windows[0][0] == 0 and windows[-1][1] == n
+    assert all(a[1] == b[0] for a, b in zip(windows, windows[1:]))
+    assert all(0 < end - start <= limit for start, end in windows)
+
+
+def test_nano_windows_short_audio_is_one_window():
+    samples = _noise(10)
+    assert sv._nano_windows(samples) == [(0, len(samples))]
+
+
+def test_nano_windows_audio_of_exactly_the_window_length_is_one_window():
+    samples = np.zeros(int(sv._NANO_WINDOW_S * 16000), dtype=np.float32)
+    assert sv._nano_windows(samples) == [(0, len(samples))]
+
+
+def test_nano_windows_empty_audio_has_no_windows():
+    assert sv._nano_windows(np.zeros(0, dtype=np.float32)) == []
+
+
+def test_nano_windows_cut_lands_in_a_silent_gap_inside_the_search_zone():
+    samples = _noise(130)
+    gap = (int(117.2 * 16000), int(117.5 * 16000))     # inside 115 s to 120 s
+    samples[gap[0]:gap[1]] = 0.0
+    windows = sv._nano_windows(samples)
+
+    assert len(windows) == 2
+    assert gap[0] <= windows[0][1] <= gap[1]
+    _assert_valid_windows(windows, len(samples), int(sv._NANO_WINDOW_S * 16000))
+
+
+def test_nano_windows_ignores_silence_before_the_search_zone():
+    samples = _noise(130)
+    samples[int(60 * 16000):int(61 * 16000)] = 0.0     # quiet, but not within 5 s of the limit
+    (_, cut), _ = sv._nano_windows(samples)
+    assert int((120 - sv._NANO_CUT_SEARCH_S) * 16000) <= cut <= 120 * 16000
+
+
+@pytest.mark.parametrize("seconds", [0.3, 2.0, 2.01, 4.0, 5.7, 9.3, 12.0])
+def test_nano_windows_cover_the_audio_without_gaps_overlaps_or_oversize_windows(seconds):
+    samples = _noise(seconds, seed=int(seconds * 100))
+    windows = sv._nano_windows(samples, window_s=2.0, search_s=0.5)
+    _assert_valid_windows(windows, len(samples), 2 * 16000)
+
+
+# --- _nano_words: timestamps are offset by each window's start ---------
+
+def test_nano_word_times_are_offset_by_their_windows_start_and_a_missing_end_becomes_the_start(
+        monkeypatch):
+    samples = np.zeros(5 * 16000, dtype=np.float32)
+    windows = sv._nano_windows(samples, window_s=2.0, search_s=0.5)
+    assert len(windows) >= 3 and all(start > 0 for start, _ in windows[1:])
+    real_windows = sv._nano_windows
+    monkeypatch.setattr(sv, "_nano_windows", lambda samples: real_windows(samples, 2.0, 0.5))
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(
+        set_num_threads=lambda n: None, inference_mode=nullcontext))
+    inputs = {"audio_chunk_index": [0], "attention_mask": [1]}
+    proc = SimpleNamespace(
+        apply_transcription_request=lambda audio, **kw: SimpleNamespace(
+            to=lambda *a, **kw: inputs),
+        decode=lambda sequences, **kw: "w x",
+        align_word_timestamps=lambda *a, **kw: [{"chunks": [
+            {"text": "w", "timestamp": (1.0, 1.5)}, {"text": "x", "timestamp": (2.0, None)}]}])
+    model = SimpleNamespace(
+        device="cpu", dtype=None,
+        generate=lambda **kw: SimpleNamespace(sequences=[[0]], alignment_logits=None))
+    monkeypatch.setattr(sv, "_get_nano", lambda model_id: (proc, model))
+
+    words = sv._nano_words(samples, "org/nano", 1)
+
+    expected = []
+    for start, _ in windows:
+        off = start / 16000
+        expected += [("w", 1.0 + off, 1.5 + off), ("x", 2.0 + off, 2.0 + off)]
+    assert words == expected
+
+
+# --- _remote_transcribe: the SSH dispatcher, with a fake `ssh` first on PATH ----
+
+_REMOTE_SRT = "1\n00:00:00,000 --> 00:00:01,000\nHi.\n"
+
+
+def _cues(text: str) -> list[tuple]:
+    return [(c.start, c.end, c.content) for c in srt_lib.parse(text)]
+
+
+@pytest.fixture
+def fake_ssh(tmp_path, monkeypatch):
+    """Install a fake `ssh` running `body` (sh); its argv and stdin land in `tmp_path/ssh-args`
+    and `tmp_path/ssh-stdin`. Returns `install(body)`. The wav's directory is `tmp_path/work`."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    (tmp_path / "work").mkdir()
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(sv, "_ABORT_POLL_S", 0.05)
+
+    def install(body: str) -> None:
+        script = bindir / "ssh"
+        script.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > '{tmp_path}/ssh-args'\n{body}\n")
+        script.chmod(0o755)
+
+    return install
+
+
+def _remote_wav(tmp_path: Path) -> Path:
+    return _write_wav(tmp_path / "work" / "audio.wav", [1, -2, 3, -4])
+
+
+def _assert_no_remote_leftovers(tmp_path: Path, wav: Path) -> None:
+    assert list(wav.parent.iterdir()) == [wav]
+
+
+def test_remote_transcribe_returns_the_srt_and_sends_model_lang_host_and_the_wav(tmp_path, fake_ssh):
+    fake_ssh(f"cat > '{tmp_path}/ssh-stdin'\nprintf '%s' '1\n00:00:00,000 --> 00:00:01,000\nHi.\n'")
+    wav = _remote_wav(tmp_path)
+
+    text, note = sv._remote_transcribe(wav, "gpu-box", "cohere-transcribe-2", 30.0)
+
+    assert note == "ok" and text is not None and " --> " in text
+    assert _cues(text) == _cues(_REMOTE_SRT)
+    args = (tmp_path / "ssh-args").read_text().split("\n")[:-1]
+    assert args == ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30",
+                    "-o", "ServerAliveCountMax=4", "--", "gpu-box", "model=cohere-transcribe-2", "lang=en"]
+    assert (tmp_path / "ssh-stdin").read_bytes() == wav.read_bytes()
+    _assert_no_remote_leftovers(tmp_path, wav)
+
+
+def test_remote_transcribe_a_paused_dispatcher_is_not_usable_and_the_note_has_its_reason(tmp_path, fake_ssh):
+    fake_ssh("echo 'whisper-job: paused (GPU reserved), retry later' >&2\nexit 75")
+    wav = _remote_wav(tmp_path)
+
+    srt, note = sv._remote_transcribe(wav, "gpu-box", "m", 30.0)
+
+    assert srt is None
+    assert note == "rc 75: whisper-job: paused (GPU reserved), retry later"
+    _assert_no_remote_leftovers(tmp_path, wav)
+
+
+def test_remote_transcribe_a_failure_without_stderr_still_reports_the_exit_code(tmp_path, fake_ssh):
+    fake_ssh("exit 255")
+    wav = _remote_wav(tmp_path)
+    assert sv._remote_transcribe(wav, "gpu-box", "m", 30.0) == (None, "rc 255")
+    _assert_no_remote_leftovers(tmp_path, wav)
+
+
+def test_remote_transcribe_note_is_the_first_nonblank_stderr_line_cut_to_200_chars(tmp_path, fake_ssh):
+    fake_ssh(f"printf '\\n  \\n{'x' * 300}\\nsecond line\\n' >&2\nexit 3")
+    srt, note = sv._remote_transcribe(_remote_wav(tmp_path), "gpu-box", "m", 30.0)
+    assert srt is None
+    assert note.startswith("rc 3: xxx") and "second" not in note and len(note) <= 200
+
+
+@pytest.mark.parametrize("body", [
+    "cat > /dev/null", "printf 'no cues here\\n'", "printf 'garbage --> garbage\\n'",
+    "printf '1\\n00:00:01,000 --> 00:00:01,000\\nHi.\\n'",
+    "printf '1\\n00:00:00,000 --> 00:00:01,000\\n  \\n'"],
+    ids=["empty-stdout", "text-without-cues", "arrow-outside-a-cue", "zero-length-cue", "blank-cue"])
+def test_remote_transcribe_exit_0_without_a_usable_srt_is_not_usable(tmp_path, fake_ssh, body):
+    fake_ssh(body)
+    wav = _remote_wav(tmp_path)
+    srt, note = sv._remote_transcribe(wav, "gpu-box", "m", 30.0)
+    assert srt is None and "not a usable SRT" in note
+    _assert_no_remote_leftovers(tmp_path, wav)
+
+
+@pytest.mark.parametrize("body, expected", [
+    ("printf '1\\n00:00:00,000-->00:00:01,000\\nHi.\\n'", ["Hi."]),
+    ("printf '7\\n00:00:00,000 --> 00:00:01,000\\nHi.\\n\\n8\\n00:00:02,000 --> 00:00:03,000\\n\\n"
+     "9\\n00:00:04,000 --> 00:00:04,000\\nZero.\\n\\n10\\n00:00:05,000 --> 00:00:06,000\\nBye.\\n'",
+     ["Hi.", "Bye."])], ids=["arrow-without-spaces", "empty-and-zero-length-cues-dropped"])
+def test_remote_transcribe_returns_the_usable_cues_recomposed(tmp_path, fake_ssh, body, expected):
+    fake_ssh(body)
+    wav = _remote_wav(tmp_path)
+
+    text, note = sv._remote_transcribe(wav, "gpu-box", "m", 30.0)
+
+    assert note == "ok" and text is not None
+    assert text.count(" --> ") == len(expected)       # what the parent counts as cues
+    assert [c.content for c in srt_lib.parse(text)] == expected
+    assert [c.index for c in srt_lib.parse(text)] == list(range(1, len(expected) + 1))
+    _assert_no_remote_leftovers(tmp_path, wav)
+
+
+@pytest.mark.parametrize("keeps_running", [False, True], ids=["exits", "keeps-running"])
+def test_remote_transcribe_output_over_the_limit_is_not_usable_and_ssh_is_killed(
+        tmp_path, fake_ssh, monkeypatch, keeps_running):
+    monkeypatch.setattr(sv, "_REMOTE_MAX_SRT_BYTES", 100)
+    tail = f"echo $$ > '{tmp_path}/ssh-pid'\nexec sleep 30" if keeps_running else ""
+    fake_ssh("head -c 500 /dev/zero\n" + tail)
+    wav = _remote_wav(tmp_path)
+
+    t0 = time.monotonic()
+    srt, note = sv._remote_transcribe(wav, "gpu-box", "m", 60.0)
+
+    assert srt is None and "8 MiB" in note
+    assert time.monotonic() - t0 < 10     # killed, not waited out (the fake sleeps 30 s)
+    if keeps_running:
+        with pytest.raises(ProcessLookupError):
+            os.kill(int((tmp_path / "ssh-pid").read_text()), 0)
+    _assert_no_remote_leftovers(tmp_path, wav)
+
+
+def test_remote_transcribe_timeout_kills_ssh_and_cleans_up(tmp_path, fake_ssh):
+    fake_ssh(f"echo $$ > '{tmp_path}/ssh-pid'\nexec sleep 30")
+    wav = _remote_wav(tmp_path)
+
+    t0 = time.monotonic()
+    srt, note = sv._remote_transcribe(wav, "gpu-box", "m", 0.4)
+
+    assert (srt, note) == (None, "timeout after 0.4s")
+    assert time.monotonic() - t0 < 10     # killed, not waited out (the fake sleeps 30 s)
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((tmp_path / "ssh-pid").read_text()), 0)
+    _assert_no_remote_leftovers(tmp_path, wav)
+
+
+def test_remote_transcribe_does_not_start_ssh_while_playback_is_active(tmp_path, fake_ssh):
+    fake_ssh("exit 0")
+    wav = _remote_wav(tmp_path)
+
+    srt, note = sv._remote_transcribe(wav, "gpu-box", "m", 30.0, should_abort=lambda: True)
+
+    assert srt is None and "playback" in note
+    assert not (tmp_path / "ssh-args").exists()
+    _assert_no_remote_leftovers(tmp_path, wav)
+
+
+def test_remote_transcribe_playback_starting_mid_upload_kills_ssh_and_cleans_up(tmp_path, fake_ssh):
+    fake_ssh(f"echo $$ > '{tmp_path}/ssh-pid'\nexec sleep 30")
+    wav = _write_wav(tmp_path / "work" / "audio.wav", [1] * 200_000)   # ssh never reads it
+    abort = Mock(side_effect=[False, False, True])      # idle at the start, busy on the second poll
+
+    t0 = time.monotonic()
+    srt, note = sv._remote_transcribe(wav, "gpu-box", "m", 60.0, should_abort=abort)
+
+    assert srt is None and note == "aborted: playback started"
+    assert time.monotonic() - t0 < 10     # killed, not waited out (the fake sleeps 30 s)
+    assert abort.call_count == 3
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((tmp_path / "ssh-pid").read_text()), 0)
+    _assert_no_remote_leftovers(tmp_path, wav)
+
+
+def test_remote_transcribe_playback_after_the_upload_does_not_discard_the_result(
+        tmp_path, fake_ssh, monkeypatch):
+    monkeypatch.setattr(sv, "_ABORT_POLL_S", 0.3)
+    fake_ssh("cat > /dev/null\nsleep 1\nprintf '%s' '1\n00:00:00,000 --> 00:00:01,000\nHi.\n'")
+    wav = _remote_wav(tmp_path)
+    abort = Mock(side_effect=[False] + [True] * 100)     # idle at the start, busy from then on
+
+    text, note = sv._remote_transcribe(wav, "gpu-box", "m", 30.0, should_abort=abort)
+
+    assert note == "ok" and text is not None and _cues(text) == _cues(_REMOTE_SRT)
+    assert abort.call_count == 1       # only the check before ssh started
+    _assert_no_remote_leftovers(tmp_path, wav)
+
+
+def test_remote_transcribe_upload_finishing_during_the_playback_request_is_not_aborted(
+        tmp_path, fake_ssh, monkeypatch):
+    monkeypatch.setattr(sv, "_ABORT_POLL_S", 0.3)
+    fake_ssh("sleep 1\nprintf '%s' '1\n00:00:00,000 --> 00:00:01,000\nHi.\n'")
+    wav = _remote_wav(tmp_path)
+    # Not consumed before the playback request, consumed by the time it answers "busy".
+    monkeypatch.setattr(sv, "_stdin_consumed", Mock(side_effect=[False, True]))
+    abort = Mock(side_effect=[False, True])
+
+    text, note = sv._remote_transcribe(wav, "gpu-box", "m", 30.0, should_abort=abort)
+
+    assert note == "ok" and text is not None
+    assert abort.call_count == 2
+    _assert_no_remote_leftovers(tmp_path, wav)
+
+
+def test_remote_transcribe_ssh_exiting_during_the_playback_request_is_not_aborted(
+        tmp_path, fake_ssh, monkeypatch):
+    monkeypatch.setattr(sv, "_ABORT_POLL_S", 0.3)
+    fake_ssh("sleep 0.5\nprintf '%s' '1\n00:00:00,000 --> 00:00:01,000\nHi.\n'")
+    wav = _remote_wav(tmp_path)
+    monkeypatch.setattr(sv, "_stdin_consumed", Mock(return_value=False))
+    calls = []
+
+    def slow_busy() -> bool:
+        calls.append(1)
+        if len(calls) == 1:
+            return False
+        time.sleep(1.5)        # ssh exits (fdinfo gone) while this "request" is in flight
+        return True
+
+    text, note = sv._remote_transcribe(wav, "gpu-box", "m", 30.0, should_abort=slow_busy)
+
+    assert note == "ok" and text is not None
+    _assert_no_remote_leftovers(tmp_path, wav)
+
+
+def test_usable_srt_out_of_range_timestamp_is_not_usable():
+    assert sv._usable_srt("1\n99999999999999:00:00,000 --> 99999999999999:00:01,000\nHi.\n") is None
+
+
+def test_stdin_consumed_follows_how_much_of_its_stdin_file_a_process_has_read(tmp_path):
+    data = tmp_path / "data"
+    data.write_bytes(b"x" * 5000)
+    script = "dd bs=1000 count=1 of=/dev/null 2>/dev/null; echo ready; exec sleep 30"
+    with open(data, "rb") as stdin, \
+            subprocess.Popen(["sh", "-c", script], stdin=stdin, stdout=subprocess.PIPE) as proc:
+        try:
+            assert proc.stdout is not None and proc.stdout.readline() == b"ready\n"
+            assert sv._stdin_consumed(proc.pid, 1000)
+            assert not sv._stdin_consumed(proc.pid, 1001)
+        finally:
+            proc.kill()
+            proc.wait()
+    assert not sv._stdin_consumed(proc.pid, 1)      # gone: unreadable counts as not consumed
+
+
+def test_remote_transcribe_missing_ssh_binary_is_not_usable(tmp_path, monkeypatch):
+    (tmp_path / "work").mkdir()
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    wav = _remote_wav(tmp_path)
+    srt, note = sv._remote_transcribe(wav, "gpu-box", "m", 30.0)
+    assert srt is None and note.startswith("ssh failed to start")
+    _assert_no_remote_leftovers(tmp_path, wav)
+
+
+# --- transcribe_to_srt: remote, then Nano, then faster-whisper ----------
+
+_REMOTE_MODEL = sv.DEFAULT_ASR_REMOTE_MODEL
+_NANO_ID = sv.DEFAULT_ASR_LOCAL_MODEL
+_ALL_TIERS = sv.AsrSettings(remote_host="gpu-box", local_model=_NANO_ID)
+
+
+_DEFAULT_WORDS = object()
+
+
+def _tiers(tmp_path, asr, *, remote=(None, "rc 75: paused"), nano=_DEFAULT_WORDS,
+           whisper=_DEFAULT_WORDS, report=None, should_abort=None):
+    """Run `transcribe_to_srt` with every tier mocked (`nano`/`whisper` are `return_value` word
+    lists, possibly empty, or exceptions to raise; unset gives one default word); returns
+    `(srt, report, mocks)`. The wav must be gone afterwards."""
+    wav = _fake_wav(tmp_path)
+    report = {} if report is None else report
+    mocks = {
+        "_remote_transcribe": Mock(return_value=remote),
+        "_nano_words": Mock(**({"side_effect": nano} if isinstance(nano, Exception)
+                               else {"return_value": [("Nano.", 0.0, 0.5)] if nano is _DEFAULT_WORDS
+                                     else nano})),
+        "_whisper_words": Mock(**({"side_effect": whisper} if isinstance(whisper, Exception)
+                                  else {"return_value": [("Whisper.", 0.0, 0.5)]
+                                        if whisper is _DEFAULT_WORDS else whisper})),
+    }
+    with patch.object(sv, "_extract_wav", return_value=wav), \
+         patch.multiple(sv, **mocks):
+        srt = sv.transcribe_to_srt(Path("/video.mkv"), 1, "medium.en", 6, asr=asr, report=report,
+                                   should_abort=should_abort)
+    assert not wav.exists()
+    return srt, report, mocks
+
+
+def test_a_usable_remote_srt_is_returned_as_is_and_no_local_engine_runs(tmp_path):
+    abort = Mock(return_value=False)
+    srt, report, mocks = _tiers(tmp_path, _ALL_TIERS, remote=("REMOTE SRT\n", "ok"), should_abort=abort)
+
+    assert srt == "REMOTE SRT\n"
+    assert report == {"engine": f"remote:{_REMOTE_MODEL}", "remote": "ok", "nano": "not tried"}
+    mocks["_nano_words"].assert_not_called()
+    mocks["_whisper_words"].assert_not_called()
+    wav, host, model, timeout_s, passed_abort = mocks["_remote_transcribe"].call_args[0]
+    assert (host, model, timeout_s, passed_abort) == ("gpu-box", _REMOTE_MODEL, 1200.0, abort)
+
+
+def test_an_unusable_remote_falls_back_to_nano(tmp_path):
+    srt, report, mocks = _tiers(tmp_path, _ALL_TIERS)
+
+    assert srt == "1\n00:00:00,000 --> 00:00:00,500\nNano.\n"
+    assert report == {"engine": f"nano:{_NANO_ID}", "remote": "rc 75: paused", "nano": "ok"}
+    assert mocks["_nano_words"].call_args[0][1:] == (_NANO_ID, 6)
+    mocks["_whisper_words"].assert_not_called()
+
+
+@pytest.mark.parametrize("error", [RuntimeError("boom"), ImportError("No module named 'torch'")])
+def test_a_nano_failure_of_any_kind_falls_back_to_whisper_and_is_recorded(tmp_path, error):
+    srt, report, mocks = _tiers(tmp_path, _ALL_TIERS, nano=error)
+
+    assert srt == "1\n00:00:00,000 --> 00:00:00,500\nWhisper.\n"
+    assert report["engine"] == "whisper:medium.en"
+    assert report["nano"] == f"{type(error).__name__}: {error}"
+    assert mocks["_whisper_words"].call_args[0][1:] == ("medium.en", 6)
+
+
+def test_nano_returning_no_words_falls_back_to_whisper_and_is_recorded(tmp_path):
+    srt, report, mocks = _tiers(tmp_path, _ALL_TIERS, nano=[])
+
+    assert srt == "1\n00:00:00,000 --> 00:00:00,500\nWhisper.\n"
+    assert report == {"engine": "whisper:medium.en", "remote": "rc 75: paused", "nano": "no words"}
+    mocks["_whisper_words"].assert_called_once()
+
+
+def test_a_long_nano_error_is_cut_to_a_short_single_line_note(tmp_path):
+    _, report, _ = _tiers(tmp_path, _ALL_TIERS, nano=RuntimeError("bad\n" + "y" * 500))
+    assert "\n" not in report["nano"] and len(report["nano"]) <= 200
+
+
+def test_without_a_remote_host_the_remote_tier_is_not_tried(tmp_path):
+    srt, report, mocks = _tiers(tmp_path, sv.AsrSettings(local_model=_NANO_ID))
+
+    assert "Nano." in srt
+    assert report["remote"] == "not configured" and report["engine"] == f"nano:{_NANO_ID}"
+    mocks["_remote_transcribe"].assert_not_called()
+
+
+def test_without_a_local_model_nano_is_skipped_and_whisper_runs(tmp_path):
+    srt, report, mocks = _tiers(tmp_path, sv.AsrSettings(remote_host="gpu-box"))
+
+    assert "Whisper." in srt
+    assert report == {"engine": "whisper:medium.en", "remote": "rc 75: paused", "nano": "not configured"}
+    mocks["_nano_words"].assert_not_called()
+
+
+def test_default_settings_mean_whisper_only(tmp_path):
+    _, report, mocks = _tiers(tmp_path, None)
+
+    assert report == {"engine": "whisper:medium.en", "remote": "not configured", "nano": "not configured"}
+    mocks["_remote_transcribe"].assert_not_called()
+    mocks["_nano_words"].assert_not_called()
+
+
+def test_a_report_passed_in_is_reset_for_each_attempt(tmp_path):
+    _, report, _ = _tiers(tmp_path, _ALL_TIERS, report={"engine": "stale", "leftover": "x"})
+    assert "leftover" not in report and report["engine"] != "stale"
+
+
+def test_the_wav_is_removed_when_whisper_fails_too(tmp_path):
+    wav = _fake_wav(tmp_path)
+    with patch.object(sv, "_extract_wav", return_value=wav), \
+         patch.object(sv, "_nano_words", side_effect=RuntimeError("nano")), \
+         patch.object(sv, "_whisper_words", side_effect=RuntimeError("whisper")):
+        with pytest.raises(RuntimeError, match="whisper"):
+            sv.transcribe_to_srt(Path("/video.mkv"), 1, "medium.en", 6,
+                                 asr=sv.AsrSettings(local_model=_NANO_ID))
+    assert not wav.exists()
+
+
+def test_playback_interrupting_the_extraction_is_not_swallowed_by_any_tier(tmp_path):
+    with patch.object(sv, "_extract_wav", side_effect=sv.ExtractionInterrupted("busy")), \
+         patch.object(sv, "_remote_transcribe") as remote:
+        with pytest.raises(sv.ExtractionInterrupted):
+            sv.transcribe_to_srt(Path("/video.mkv"), 1, "medium.en", 6, asr=_ALL_TIERS)
+    remote.assert_not_called()
+
+
+# --- ASR_* settings ----------------------------------------------------
+
+def test_asr_settings_defaults():
+    assert sv._asr_settings_from_env({}) == sv.AsrSettings(
+        remote_host="", remote_model="cohere-transcribe-2", remote_timeout_s=1200.0,
+        local_model="CohereLabs/cohere-transcribe-2.0-nano")
+
+
+def test_asr_settings_explicit_values():
+    env = {"ASR_REMOTE_HOST": " gpu-box ", "ASR_REMOTE_MODEL": "other-model",
+           "ASR_REMOTE_TIMEOUT_MIN": "5", "ASR_LOCAL_MODEL": "org/local"}
+    assert sv._asr_settings_from_env(env) == sv.AsrSettings(
+        remote_host="gpu-box", remote_model="other-model", remote_timeout_s=300.0, local_model="org/local")
+
+
+def test_an_empty_asr_local_model_turns_nano_off_but_unset_keeps_the_default():
+    assert sv._asr_settings_from_env({"ASR_LOCAL_MODEL": ""}).local_model == ""
+    assert sv._asr_settings_from_env({"ASR_LOCAL_MODEL": "  "}).local_model == ""
+    assert sv._asr_settings_from_env({}).local_model == sv.DEFAULT_ASR_LOCAL_MODEL
+
+
+def test_an_empty_remote_model_means_the_default():
+    assert sv._asr_settings_from_env({"ASR_REMOTE_MODEL": ""}).remote_model == "cohere-transcribe-2"
+
+
+@pytest.mark.parametrize("bad_value", ["nan", "inf", "abc", "0", "-3", "1441", "1e308"])
+def test_a_bad_remote_timeout_warns_and_uses_the_default(bad_value, capsys):
+    settings = sv._asr_settings_from_env({"ASR_REMOTE_TIMEOUT_MIN": bad_value})
+
+    assert settings.remote_timeout_s == 1200.0
+    assert "ASR_REMOTE_TIMEOUT_MIN" in capsys.readouterr().err
+
+
+def test_the_upper_bound_of_the_remote_timeout_is_accepted():
+    assert sv._asr_settings_from_env({"ASR_REMOTE_TIMEOUT_MIN": "1440"}).remote_timeout_s == 1440 * 60
+
+
 # --- CLI mode: `python3 -m media_stack.subverify transcribe ...` --------
 
 _SRT_HI = "1\n00:00:00,000 --> 00:00:01,000\nHi.\n"
@@ -623,6 +1119,35 @@ def test_cli_transcribe_writes_cumulative_wait_report_after_a_retry(tmp_path, mo
     assert rc == 0
     report = tmp_path / sv.CHILD_PLAYBACK_WAIT_REPORT_FILENAME
     assert float(report.read_text()) == pytest.approx(25.0)
+
+
+def test_cli_transcribe_passes_the_asr_settings_and_writes_the_asr_report(tmp_path, monkeypatch):
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+
+    def _transcribe(*args, report, **kwargs):
+        report.update(engine="nano:org/local", remote="not configured", nano="ok")
+        return _SRT_HI
+
+    transcribe = Mock(side_effect=_transcribe)
+    rc = _run_cli({**_KEY, "ASR_REMOTE_HOST": "gpu-box", "ASR_LOCAL_MODEL": ""}, transcribe)
+
+    assert rc == 0
+    asr = transcribe.call_args.kwargs["asr"]
+    assert (asr.remote_host, asr.local_model) == ("gpu-box", "")
+    assert json.loads((tmp_path / sv.CHILD_ASR_REPORT_FILENAME).read_text()) == {
+        "engine": "nano:org/local", "remote": "not configured", "nano": "ok"}
+
+
+def test_cli_transcribe_without_tmpdir_still_succeeds_without_an_asr_report(monkeypatch, capsys):
+    monkeypatch.delenv("TMPDIR", raising=False)
+    assert _run_cli(_KEY, Mock(return_value=_SRT_HI)) == 0
+    assert "Hi." in capsys.readouterr().out
+
+
+def test_cli_transcribe_failure_writes_no_asr_report(tmp_path, monkeypatch):
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    assert _run_cli(_KEY, Mock(side_effect=RuntimeError("boom"))) == 1
+    assert not (tmp_path / sv.CHILD_ASR_REPORT_FILENAME).exists()
 
 
 # --- reading a generated track's cues out of the container (generated -> real upgrade check) ---

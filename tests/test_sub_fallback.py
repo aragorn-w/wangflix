@@ -1098,6 +1098,86 @@ def test_transcribe_in_subprocess_deducts_the_childs_reported_wait_from_the_budg
     assert budget.remaining_s == pytest.approx(600.0 - expected_spent_s)
 
 
+# --- the child's ASR report: which engine made the transcript ---
+
+_NANO_REPORT = {"engine": "nano:org/model", "remote": "rc 75: paused", "nano": "ok"}
+
+
+def test_read_child_asr_report_valid(tmp_path):
+    (tmp_path / sf.CHILD_ASR_REPORT_FILENAME).write_text(json.dumps(_NANO_REPORT))
+    assert sf._read_child_asr_report(tmp_path) == _NANO_REPORT
+
+
+def test_read_child_asr_report_keeps_only_known_string_fields(tmp_path):
+    (tmp_path / sf.CHILD_ASR_REPORT_FILENAME).write_text(
+        json.dumps({"engine": "whisper:medium.en", "nano": 3, "other": "x"}))
+    assert sf._read_child_asr_report(tmp_path) == {"engine": "whisper:medium.en"}
+
+
+@pytest.mark.parametrize("content", [None, "", "not json {", "[1, 2]", '"text"', "\xff\xfe"],
+                         ids=["missing", "empty", "garbage", "list", "string", "not-utf8"])
+def test_read_child_asr_report_missing_or_bad_is_empty_and_never_raises(tmp_path, content):
+    if content is not None:
+        (tmp_path / sf.CHILD_ASR_REPORT_FILENAME).write_bytes(content.encode("latin-1"))
+    assert sf._read_child_asr_report(tmp_path) == {}
+
+
+def test_transcribe_in_subprocess_deletes_a_stale_asr_report_before_the_child_starts(tmp_path):
+    report = tmp_path / sf.CHILD_ASR_REPORT_FILENAME
+    report.write_text(json.dumps(_NANO_REPORT))
+    seen = []
+
+    def _popen(*args, **kwargs):
+        seen.append(report.exists())
+        return _fake_proc()
+
+    with _fake_child(_fake_proc(), stdout_text="SRT OUTPUT") as (popen, _):
+        popen.side_effect = _popen
+        _transcribe(tmp_path)
+
+    assert seen == [False]
+    assert sf._read_child_asr_report(tmp_path) == {}
+
+
+def _child_reporting(report, srt=_HI_SRT):
+    """A `_transcribe_in_subprocess` stand-in whose child leaves `report` in the workdir."""
+    def _fake(video, audio_idx, cfg, budget, workdir, timeout_s):
+        if report is not None:
+            (workdir / sf.CHILD_ASR_REPORT_FILENAME).write_text(json.dumps(report))
+        return srt
+    return _fake
+
+
+def test_the_asr_engine_is_recorded_and_the_sidecar_still_counts_as_a_whisper_one(tmp_path):
+    video = _media(tmp_path)
+    rec, mocks = _candidate(
+        tmp_path, video=video, _transcribe_in_subprocess={"side_effect": _child_reporting(_NANO_REPORT)},
+        _run_consolidate_subs_directly={"return_value": (True, "ok")}, **_PLACED)
+
+    assert (rec["asr_engine"], rec["asr_remote"], rec["asr_nano"]) == ("nano:org/model", "rc 75: paused", "ok")
+    assert rec["source"] == "whisper" and rec["whisper_cues"] == 1
+    assert mocks["_place_sidecar"].call_args[0][1] == video.with_name(video.stem + ".en.generated.srt")
+
+
+def test_no_asr_keys_are_recorded_when_the_child_left_no_report(tmp_path):
+    rec, _ = _candidate(tmp_path, _transcribe_in_subprocess={"side_effect": _child_reporting(None)},
+                        **_PLACED)
+    assert rec["source"] == "whisper"
+    assert not [k for k in rec if k.startswith("asr_")]
+
+
+def test_the_asr_engine_is_recorded_even_when_the_transcript_has_no_cues(tmp_path):
+    rec, _ = _candidate(tmp_path, _transcribe_in_subprocess={"side_effect": _child_reporting(_NANO_REPORT, "")})
+    assert rec["result"] == "TOO_FEW_CUES" and rec["asr_engine"] == "nano:org/model"
+
+
+def test_a_dub_run_records_the_asr_engine_too(tmp_path):
+    rec, _, _ = _dub_candidate(
+        tmp_path, [_dub_info(), _dub_info(subs=("English", "English (dub)"))],
+        _transcribe_in_subprocess={"side_effect": _child_reporting(_NANO_REPORT)})
+    assert rec["result"] == "FIXED" and rec["asr_engine"] == "nano:org/model"
+
+
 # --- _run_consolidate_subs_directly ----------------------------------------
 
 def test_run_consolidate_subs_directly_success_returns_true_and_detail(tmp_path):

@@ -4,9 +4,11 @@
 `consolidate-subs.py` records files with no English candidate (or only an embedded forced
 English track) in `var/state/needs-english.json` (first_seen/last_seen, keyed by resolved
 path). Once a file has waited past `SUB_FALLBACK_AGE_HOURS` (default 24), this script tries subliminal
-(via `media_stack.subtitles.fetch_via_subliminal`), then local whisper transcription,
-and accepts only a result verified to belong to THIS file. Working files live in a
-per-file temp directory under `WORKDIR_ROOT` (local disk, never the media pool).
+(via `media_stack.subtitles.fetch_via_subliminal`), then a whole-file transcription (a remote
+ASR dispatcher over SSH if configured, else local Cohere Transcribe 2 Nano, else
+faster-whisper; see `media_stack.subverify`), and accepts only a result verified to belong to
+THIS file. Working files live in a per-file temp directory under `WORKDIR_ROOT` (local disk,
+never the media pool).
 
 VERIFICATION
   - Subliminal can return the WRONG episode: `media_stack.subverify.overlap()` needs BOTH
@@ -15,10 +17,11 @@ VERIFICATION
   - An UNTAGGED/`und` audio stream may not be English: `detect_language` (a MULTILINGUAL
     model, never `.en`) must confirm it first.
   If subliminal's candidate fails, the whole file is transcribed. An ASR of the episode
-  itself is always the right episode, so only "did it produce speech" applies. A Whisper
-  transcript is published as `<stem>.en.generated.srt` (subliminal's stays `<stem>.en.srt`)
-  so consolidate-subs.py prefers any real subtitle later and names the muxed track
-  "English (generated)".
+  itself is always the right episode, so only "did it produce speech" applies. A generated
+  transcript (whatever engine made it) is published as `<stem>.en.generated.srt`
+  (subliminal's stays `<stem>.en.srt`) so consolidate-subs.py prefers any real subtitle later
+  and names the muxed track "English (generated)". The engine used is logged as `asr_engine`
+  (plus `asr_remote`, `asr_nano`: why the earlier tiers were skipped).
 
 NO-CLOBBER PLACEMENT (`_place_sidecar`): right before writing, the file is re-probed; if
 CONSOLIDATED_SUBS appeared or any English sidecar now exists, this run backs off
@@ -53,7 +56,7 @@ starts the next.
 run; same budget, playback gate and logs): a different job.
 A CONSOLIDATED_SUBS anime file (`is_anime`: Sonarr `seriesType`, else the path keywords) that
 keeps both Japanese and English audio (`is_dual_audio`) but has no dub-like English text
-subtitle (`has_dub_subtitle`) and no `.en.dub.srt` gets a whole-file Whisper transcript of its
+subtitle (`has_dub_subtitle`) and no `.en.dub.srt` gets a whole-file generated transcript of its
 English audio, published as `<stem>.en.dub.srt` (same no-clobber placement); consolidate-subs.py
 then adds it as the "English (dub)" track. Targets come from walking `MEDIA_ROOT`'s `tv/`
 `.mkv` files (a Radarr movie is never anime); a file whose tag, audio and subtitles settle it
@@ -106,8 +109,8 @@ from media_stack.subtitles import (  # noqa: E402
     fetch_via_subliminal, find_dub_sidecars, find_sidecar_subs, has_dub_subtitle,
 )
 from media_stack.subverify import (  # noqa: E402
-    CHILD_PLAYBACK_WAIT_REPORT_FILENAME, MIN_ASR_WORDS, MIN_BIGRAM_RATIO,
-    MIN_WORD_RATIO, asr_window, detect_language, english_audio_stream,
+    CHILD_ASR_REPORT_FILENAME, CHILD_PLAYBACK_WAIT_REPORT_FILENAME, MIN_ASR_WORDS,
+    MIN_BIGRAM_RATIO, MIN_WORD_RATIO, asr_window, detect_language, english_audio_stream,
     is_audio_explicitly_english, overlap,
 )
 
@@ -310,6 +313,23 @@ def _read_child_playback_wait_report(workdir: Path) -> float:
         return 0.0
 
 
+def _read_child_asr_report(workdir: Path) -> dict[str, str]:
+    """The transcribe child's `engine`/`remote`/`nano` notes; a missing or bad report is `{}`
+    (bookkeeping must never fail a successful transcription)."""
+    try:
+        data = json.loads((workdir / CHILD_ASR_REPORT_FILENAME).read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: data[k] for k in ("engine", "remote", "nano") if isinstance(data.get(k), str)}
+
+
+def _record_asr_report(rec: dict, workdir: Path) -> None:
+    for key, value in _read_child_asr_report(workdir).items():
+        rec[f"asr_{key}"] = value
+
+
 def _wait_for_exit_unreaped(pid: int, timeout_s: float) -> bool:
     """Poll for `pid`'s exit WITHOUT reaping it (`os.waitid` + `WNOWAIT`): reaping frees
     the pid and process-group id for reuse, so a later `killpg` could hit an unrelated
@@ -383,7 +403,10 @@ def _transcribe_in_subprocess(video: Path, audio_idx: int, cfg: Config,
     remaining allowance; the seconds it spent waiting are deducted from `budget` on EVERY
     exit path. Only a timeout becomes `ASRTimeout`; exit 2 maps to `PlaybackWaitTimeout`,
     exit 3 to `MissingJellyfinKey`. Process-group discipline: `_run_child_in_own_group`.
+    The child's ASR report is deleted first so a stale one is never read; the callers read
+    it after success (`_record_asr_report`).
     """
+    (workdir / CHILD_ASR_REPORT_FILENAME).unlink(missing_ok=True)
     cmd = [sys.executable, "-m", "media_stack.subverify", "transcribe",
            str(video), str(audio_idx), cfg.whisper_model, str(cfg.whisper_threads)]
     remaining_wait_min = max(0.0, budget.remaining_s) / 60.0
@@ -811,6 +834,7 @@ def process_candidate(video: Path, cfg: Config, jellyfin: JellyfinClient,
                 rec["result"] = "MISSING_JELLYFIN_KEY"
                 rec["error"] = str(exc)
                 return rec
+            _record_asr_report(rec, workdir)
             cue_count = srt_text.count(" --> ")
             rec["whisper_cues"] = cue_count
             if cue_count >= MIN_WHISPER_CUES:
@@ -944,6 +968,7 @@ def process_dub_candidate(video: Path, cfg: Config, jellyfin: JellyfinClient,
             rec["result"] = "MISSING_JELLYFIN_KEY"
             rec["error"] = str(exc)
             return rec
+        _record_asr_report(rec, workdir)
         rec["whisper_cues"] = srt_text.count(" --> ")
         if rec["whisper_cues"] < MIN_WHISPER_CUES:
             rec["result"] = "TOO_FEW_CUES"

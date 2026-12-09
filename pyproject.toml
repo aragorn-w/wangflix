@@ -16,6 +16,9 @@ dependencies = [
     "faster-whisper>=1.2",
     "subliminal>=2.8",
     "ffsubsync>=0.5",
+    "torch",
+    "torchaudio",
+    "transformers",
 ]
 
 [dependency-groups]
@@ -27,6 +30,20 @@ dev = [
 
 [tool.uv]
 package = false
+
+# Local Cohere Transcribe 2 Nano (media_stack/subverify.py): no transformers release supports the
+# model yet, so transformers is pinned to a git commit (a fixed `rev` is what keeps the nightly
+# `uv lock --upgrade` from moving it). torch and torchaudio come from the CPU-only index: the
+# default PyPI wheels pull multi-GB CUDA packages that this host's GPU cannot use.
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+torchaudio = { index = "pytorch-cpu" }
+transformers = { git = "https://github.com/huggingface/transformers", rev = "2ee140de2a64a4fcfc9a31a1f8d81422c9343ba7" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [tool.ruff]
 line-length = 100
