@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import wave
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -661,12 +662,12 @@ def test_remote_transcribe_note_is_the_first_nonblank_stderr_line_cut_to_200_cha
 
 
 @pytest.mark.parametrize("body", [
-    "cat > /dev/null", "printf 'no cues here\\n'", "printf 'garbage --> garbage\\n'",
+    "", "printf 'no cues here\\n'", "printf 'garbage --> garbage\\n'",
     "printf '1\\n00:00:01,000 --> 00:00:01,000\\nHi.\\n'",
     "printf '1\\n00:00:00,000 --> 00:00:01,000\\n  \\n'"],
     ids=["empty-stdout", "text-without-cues", "arrow-outside-a-cue", "zero-length-cue", "blank-cue"])
 def test_remote_transcribe_exit_0_without_a_usable_srt_is_not_usable(tmp_path, fake_ssh, body):
-    fake_ssh(body)
+    fake_ssh("cat > /dev/null\n" + body)
     wav = _remote_wav(tmp_path)
     srt, note = sv._remote_transcribe(wav, "gpu-box", "m", 30.0)
     assert srt is None and "not a usable SRT" in note
@@ -679,7 +680,7 @@ def test_remote_transcribe_exit_0_without_a_usable_srt_is_not_usable(tmp_path, f
      "9\\n00:00:04,000 --> 00:00:04,000\\nZero.\\n\\n10\\n00:00:05,000 --> 00:00:06,000\\nBye.\\n'",
      ["Hi.", "Bye."])], ids=["arrow-without-spaces", "empty-and-zero-length-cues-dropped"])
 def test_remote_transcribe_returns_the_usable_cues_recomposed(tmp_path, fake_ssh, body, expected):
-    fake_ssh(body)
+    fake_ssh("cat > /dev/null\n" + body)
     wav = _remote_wav(tmp_path)
 
     text, note = sv._remote_transcribe(wav, "gpu-box", "m", 30.0)
@@ -696,7 +697,8 @@ def test_remote_transcribe_output_over_the_limit_is_not_usable_and_ssh_is_killed
         tmp_path, fake_ssh, monkeypatch, keeps_running):
     monkeypatch.setattr(sv, "_REMOTE_MAX_SRT_BYTES", 100)
     tail = f"echo $$ > '{tmp_path}/ssh-pid'\nexec sleep 30" if keeps_running else ""
-    fake_ssh("head -c 500 /dev/zero\n" + tail)
+    drain = "" if keeps_running else "cat > /dev/null\n"       # exiting with rc 0 means the wav was read
+    fake_ssh(drain + "head -c 500 /dev/zero\n" + tail)
     wav = _remote_wav(tmp_path)
 
     t0 = time.monotonic()
@@ -724,39 +726,84 @@ def test_remote_transcribe_timeout_kills_ssh_and_cleans_up(tmp_path, fake_ssh):
     _assert_no_remote_leftovers(tmp_path, wav)
 
 
-def test_remote_transcribe_does_not_start_ssh_while_playback_is_active(tmp_path, fake_ssh):
-    fake_ssh("exit 0")
-    wav = _remote_wav(tmp_path)
+_REMOTE_OK_SCRIPT = "cat > '{stdin}'\nprintf '%s' '1\n00:00:00,000 --> 00:00:01,000\nHi.\n'"
 
-    srt, note = sv._remote_transcribe(wav, "gpu-box", "m", 30.0, should_abort=lambda: True)
 
-    assert srt is None and "playback" in note
-    assert not (tmp_path / "ssh-args").exists()
+def _big_remote_wav(tmp_path: Path, samples: int = 655_360) -> Path:
+    """About 1.25 MiB: over the 64 KiB pipe buffer, so a writer feeding a stalled ssh blocks."""
+    return _write_wav(tmp_path / "work" / "audio.wav", [1] * samples)
+
+
+@pytest.fixture
+def pacing(monkeypatch):
+    """Record every pacing sleep of the upload writer (and still sleep); returns the list."""
+    sleeps: list[float] = []
+    real_sleep = time.sleep
+
+    def recording_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        real_sleep(seconds)
+
+    monkeypatch.setattr(sv, "_pace_sleep", recording_sleep)
+    return sleeps
+
+
+def _upload_threads() -> list[threading.Thread]:
+    return [t for t in threading.enumerate() if t.name == "subverify-upload"]
+
+
+def test_remote_transcribe_playback_active_from_the_start_still_runs_ssh_with_the_whole_wav(
+        tmp_path, fake_ssh):
+    fake_ssh(_REMOTE_OK_SCRIPT.format(stdin=tmp_path / "ssh-stdin"))
+    wav = _write_wav(tmp_path / "work" / "audio.wav", [1, -2, 3] * 20_000)
+    abort = Mock(return_value=True)
+
+    text, note = sv._remote_transcribe(wav, "gpu-box", "m", 30.0, should_abort=abort)
+
+    assert note == "ok" and text is not None and _cues(text) == _cues(_REMOTE_SRT)
+    assert (tmp_path / "ssh-stdin").read_bytes() == wav.read_bytes()
+    assert abort.call_count >= 1
     _assert_no_remote_leftovers(tmp_path, wav)
 
 
-def test_remote_transcribe_playback_starting_mid_upload_kills_ssh_and_cleans_up(tmp_path, fake_ssh):
-    fake_ssh(f"echo $$ > '{tmp_path}/ssh-pid'\nexec sleep 30")
-    wav = _write_wav(tmp_path / "work" / "audio.wav", [1] * 200_000)   # ssh never reads it
-    abort = Mock(side_effect=[False, False, True])      # idle at the start, busy on the second poll
+def test_remote_transcribe_idle_upload_is_not_paced(tmp_path, fake_ssh, pacing):
+    fake_ssh(_REMOTE_OK_SCRIPT.format(stdin=tmp_path / "ssh-stdin"))
+    wav = _big_remote_wav(tmp_path)
+
+    text, note = sv._remote_transcribe(wav, "gpu-box", "m", 30.0, should_abort=lambda: False)
+
+    assert note == "ok" and text is not None
+    assert (tmp_path / "ssh-stdin").read_bytes() == wav.read_bytes()
+    assert pacing == []
+    _assert_no_remote_leftovers(tmp_path, wav)
+
+
+def test_remote_transcribe_playback_throttles_the_upload_to_the_configured_rate(
+        tmp_path, fake_ssh, monkeypatch, pacing):
+    rate = 512 * 1024
+    monkeypatch.setattr(sv, "_REMOTE_PLAYBACK_BYTES_PER_S", rate)
+    fake_ssh(_REMOTE_OK_SCRIPT.format(stdin=tmp_path / "ssh-stdin"))
+    wav = _write_wav(tmp_path / "work" / "audio.wav", [1] * 131_072)     # 256 KiB plus header
+    size = wav.stat().st_size
 
     t0 = time.monotonic()
-    srt, note = sv._remote_transcribe(wav, "gpu-box", "m", 60.0, should_abort=abort)
+    text, note = sv._remote_transcribe(wav, "gpu-box", "m", 30.0, should_abort=lambda: True)
+    elapsed = time.monotonic() - t0
 
-    assert srt is None and note == "aborted: playback started"
-    assert time.monotonic() - t0 < 10     # killed, not waited out (the fake sleeps 30 s)
-    assert abort.call_count == 3
-    with pytest.raises(ProcessLookupError):
-        os.kill(int((tmp_path / "ssh-pid").read_text()), 0)
+    assert note == "ok" and text is not None
+    assert (tmp_path / "ssh-stdin").read_bytes() == wav.read_bytes()
+    assert len(pacing) == -(-size // sv._REMOTE_CHUNK_BYTES)       # one sleep per chunk
+    assert sum(pacing) == pytest.approx(size / rate)               # so the rate is the cap
+    assert elapsed >= 0.9 * size / rate
     _assert_no_remote_leftovers(tmp_path, wav)
 
 
-def test_remote_transcribe_playback_after_the_upload_does_not_discard_the_result(
+def test_remote_transcribe_stops_asking_about_playback_once_the_upload_is_done(
         tmp_path, fake_ssh, monkeypatch):
     monkeypatch.setattr(sv, "_ABORT_POLL_S", 0.3)
     fake_ssh("cat > /dev/null\nsleep 1\nprintf '%s' '1\n00:00:00,000 --> 00:00:01,000\nHi.\n'")
-    wav = _remote_wav(tmp_path)
-    abort = Mock(side_effect=[False] + [True] * 100)     # idle at the start, busy from then on
+    wav = _remote_wav(tmp_path)                                    # one chunk, written at once
+    abort = Mock(return_value=True)
 
     text, note = sv._remote_transcribe(wav, "gpu-box", "m", 30.0, should_abort=abort)
 
@@ -765,61 +812,66 @@ def test_remote_transcribe_playback_after_the_upload_does_not_discard_the_result
     _assert_no_remote_leftovers(tmp_path, wav)
 
 
-def test_remote_transcribe_upload_finishing_during_the_playback_request_is_not_aborted(
-        tmp_path, fake_ssh, monkeypatch):
-    monkeypatch.setattr(sv, "_ABORT_POLL_S", 0.3)
-    fake_ssh("sleep 1\nprintf '%s' '1\n00:00:00,000 --> 00:00:01,000\nHi.\n'")
-    wav = _remote_wav(tmp_path)
-    # Not consumed before the playback request, consumed by the time it answers "busy".
-    monkeypatch.setattr(sv, "_stdin_consumed", Mock(side_effect=[False, True]))
-    abort = Mock(side_effect=[False, True])
+def test_remote_transcribe_playback_ending_mid_upload_speeds_the_upload_up(
+        tmp_path, fake_ssh, monkeypatch, pacing):
+    rate = 320 * 1024                  # 0.2 s per chunk: about 4 s if it stayed throttled
+    monkeypatch.setattr(sv, "_REMOTE_PLAYBACK_BYTES_PER_S", rate)
+    fake_ssh(_REMOTE_OK_SCRIPT.format(stdin=tmp_path / "ssh-stdin"))
+    wav = _big_remote_wav(tmp_path)
+    chunks = -(-wav.stat().st_size // sv._REMOTE_CHUNK_BYTES)
+    # Playing until the writer has paced its first chunk, then idle: keyed to the writer's
+    # progress rather than a timer, so a slow writer start cannot skip the paced phase.
+    abort = Mock(side_effect=lambda: not pacing)
 
+    t0 = time.monotonic()
     text, note = sv._remote_transcribe(wav, "gpu-box", "m", 30.0, should_abort=abort)
+    elapsed = time.monotonic() - t0
 
     assert note == "ok" and text is not None
-    assert abort.call_count == 2
+    assert (tmp_path / "ssh-stdin").read_bytes() == wav.read_bytes()
+    assert 1 <= len(pacing) < chunks / 2
+    assert elapsed < 0.5 * wav.stat().st_size / rate
     _assert_no_remote_leftovers(tmp_path, wav)
 
 
-def test_remote_transcribe_ssh_exiting_during_the_playback_request_is_not_aborted(
+def test_remote_transcribe_ssh_exiting_without_reading_stdin_is_reported_and_the_writer_ends(
         tmp_path, fake_ssh, monkeypatch):
-    monkeypatch.setattr(sv, "_ABORT_POLL_S", 0.3)
-    fake_ssh("sleep 0.5\nprintf '%s' '1\n00:00:00,000 --> 00:00:01,000\nHi.\n'")
-    wav = _remote_wav(tmp_path)
-    monkeypatch.setattr(sv, "_stdin_consumed", Mock(return_value=False))
-    calls = []
+    fake_ssh("exit 3")
+    wav = _big_remote_wav(tmp_path)
+    thread_errors: list = []
+    monkeypatch.setattr(threading, "excepthook", thread_errors.append)
 
-    def slow_busy() -> bool:
-        calls.append(1)
-        if len(calls) == 1:
-            return False
-        time.sleep(1.5)        # ssh exits (fdinfo gone) while this "request" is in flight
-        return True
+    t0 = time.monotonic()
+    srt, note = sv._remote_transcribe(wav, "gpu-box", "m", 60.0)
 
-    text, note = sv._remote_transcribe(wav, "gpu-box", "m", 30.0, should_abort=slow_busy)
+    assert (srt, note) == (None, "rc 3")
+    assert time.monotonic() - t0 < 10
+    assert _upload_threads() == []
+    assert thread_errors == []
+    _assert_no_remote_leftovers(tmp_path, wav)
 
-    assert note == "ok" and text is not None
+
+def test_remote_transcribe_timeout_with_a_blocked_upload_returns_and_the_writer_ends(
+        tmp_path, fake_ssh, monkeypatch):
+    fake_ssh(f"echo $$ > '{tmp_path}/ssh-pid'\nexec sleep 30")      # never reads stdin
+    wav = _big_remote_wav(tmp_path)
+    thread_errors: list = []
+    monkeypatch.setattr(threading, "excepthook", thread_errors.append)
+
+    t0 = time.monotonic()
+    srt, note = sv._remote_transcribe(wav, "gpu-box", "m", 0.4, should_abort=lambda: True)
+
+    assert (srt, note) == (None, "timeout after 0.4s")
+    assert time.monotonic() - t0 < 10     # killed, not waited out (the fake sleeps 30 s)
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((tmp_path / "ssh-pid").read_text()), 0)
+    assert _upload_threads() == []
+    assert thread_errors == []
     _assert_no_remote_leftovers(tmp_path, wav)
 
 
 def test_usable_srt_out_of_range_timestamp_is_not_usable():
     assert sv._usable_srt("1\n99999999999999:00:00,000 --> 99999999999999:00:01,000\nHi.\n") is None
-
-
-def test_stdin_consumed_follows_how_much_of_its_stdin_file_a_process_has_read(tmp_path):
-    data = tmp_path / "data"
-    data.write_bytes(b"x" * 5000)
-    script = "dd bs=1000 count=1 of=/dev/null 2>/dev/null; echo ready; exec sleep 30"
-    with open(data, "rb") as stdin, \
-            subprocess.Popen(["sh", "-c", script], stdin=stdin, stdout=subprocess.PIPE) as proc:
-        try:
-            assert proc.stdout is not None and proc.stdout.readline() == b"ready\n"
-            assert sv._stdin_consumed(proc.pid, 1000)
-            assert not sv._stdin_consumed(proc.pid, 1001)
-        finally:
-            proc.kill()
-            proc.wait()
-    assert not sv._stdin_consumed(proc.pid, 1)      # gone: unreadable counts as not consumed
 
 
 def test_remote_transcribe_missing_ssh_binary_is_not_usable(tmp_path, monkeypatch):
@@ -1435,3 +1487,86 @@ def test_upgrade_thresholds_are_the_ones_sub_fallback_uses():
         sys.modules.pop(name, None)
     assert (mod.MIN_WORD_RATIO, mod.MIN_BIGRAM_RATIO, mod.MIN_ASR_WORDS) == (
         sv.MIN_WORD_RATIO, sv.MIN_BIGRAM_RATIO, sv.MIN_ASR_WORDS) == (0.60, 0.40, 15)
+
+
+def test_remote_transcribe_a_wav_read_error_mid_upload_discards_the_result(tmp_path, fake_ssh, monkeypatch):
+    fake_ssh("cat > /dev/null\nprintf '%s' '1\n00:00:00,000 --> 00:00:01,000\nHi.\n'")
+    wav = _remote_wav(tmp_path)
+    real_upload = sv._upload_wav
+
+    class FailingReader:
+        def __init__(self, fh):
+            self._fh, self._reads = fh, 0
+
+        def read(self, size):
+            self._reads += 1
+            if self._reads > 1:
+                raise OSError("simulated EIO")
+            return self._fh.read(size)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._fh.close()
+
+    monkeypatch.setattr(sv, "_upload_wav", lambda src, stdin, throttle, uploaded:
+                        real_upload(FailingReader(src), stdin, throttle, uploaded))
+
+    assert sv._remote_transcribe(wav, "gpu-box", "m", 30.0) == (None, "upload incomplete")
+    _assert_no_remote_leftovers(tmp_path, wav)
+
+
+def test_remote_transcribe_exit_0_after_reading_only_a_prefix_of_the_wav_is_not_accepted(
+        tmp_path, fake_ssh, monkeypatch):
+    fake_ssh("head -c 1000 > /dev/null\nprintf '%s' '1\n00:00:00,000 --> 00:00:01,000\nHi.\n'\nexit 0")
+    wav = _big_remote_wav(tmp_path)
+    assert wav.stat().st_size > 1024 * 1024
+    thread_errors: list = []
+    monkeypatch.setattr(threading, "excepthook", thread_errors.append)
+
+    t0 = time.monotonic()
+    assert sv._remote_transcribe(wav, "gpu-box", "m", 30.0) == (None, "upload incomplete")
+
+    assert time.monotonic() - t0 < 10
+    assert _upload_threads() == []
+    assert thread_errors == []
+    _assert_no_remote_leftovers(tmp_path, wav)
+
+
+def test_remote_transcribe_a_writer_thread_that_cannot_start_returns_and_ssh_is_not_left_running(
+        tmp_path, fake_ssh, monkeypatch):
+    fake_ssh("exec sleep 30")
+    wav = _remote_wav(tmp_path)
+
+    def cannot_start(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(sv.threading.Thread, "start", cannot_start)
+
+    t0 = time.monotonic()
+    srt, note = sv._remote_transcribe(wav, "gpu-box", "m", 30.0)
+
+    assert (srt, note) == (None, "upload thread failed to start")
+    assert time.monotonic() - t0 < 10     # ssh was killed, not waited out (the fake sleeps 30 s)
+    assert _upload_threads() == []
+    _assert_no_remote_leftovers(tmp_path, wav)
+
+
+def test_remote_transcribe_playback_starting_mid_upload_paces_the_rest_and_the_wav_arrives_whole(
+        tmp_path, fake_ssh, monkeypatch):
+    sleeps: list[float] = []
+    monkeypatch.setattr(sv, "_pace_sleep", sleeps.append)       # records, does not sleep
+    # ssh starts reading 0.6 s in, so the writer is blocked on the full pipe while the poll
+    # (every 0.05 s) sees playback start; the margin covers a loaded scheduler.
+    fake_ssh("sleep 0.6\n" + _REMOTE_OK_SCRIPT.format(stdin=tmp_path / "ssh-stdin"))
+    wav = _big_remote_wav(tmp_path)
+    abort = Mock(side_effect=[False] + [True] * 1000)       # idle before ssh starts, playing from the first poll
+
+    text, note = sv._remote_transcribe(wav, "gpu-box", "m", 30.0, should_abort=abort)
+
+    assert note == "ok" and text is not None and _cues(text) == _cues(_REMOTE_SRT)
+    assert (tmp_path / "ssh-stdin").read_bytes() == wav.read_bytes()
+    assert abort.call_count >= 2
+    assert sleeps and all(s > 0 for s in sleeps)
+    _assert_no_remote_leftovers(tmp_path, wav)

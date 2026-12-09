@@ -9,7 +9,8 @@ the wrong-episode case. `faster_whisper` is imported lazily.
 Whole-file transcription (`transcribe_to_srt`) tries, in order: a remote ASR dispatcher over
 SSH (`ASR_REMOTE_HOST`), local Cohere Transcribe 2 Nano on CPU (`ASR_LOCAL_MODEL`; `torch` and
 `transformers` are imported lazily, only here), then faster-whisper. The window checks
-(`asr_window`, `detect_language`) stay on faster-whisper.
+(`asr_window`, `detect_language`) stay on faster-whisper. Playback never skips or aborts the
+remote tier (that would move the work onto the local CPU); it only rate-limits the upload.
 
 Playback-aware extraction: `_extract_wav` calls an optional `should_abort` before
 spawning ffmpeg and every `_ABORT_POLL_S` while it runs; on a hit it kills ffmpeg,
@@ -35,11 +36,12 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import wave
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, BinaryIO, Callable
 
 from media_stack.audio import is_commentary_audio
 from media_stack.envconfig import env_float
@@ -390,18 +392,45 @@ _REMOTE_MAX_SRT_BYTES = 8 * 1024 * 1024   # the bound the subtitle content gate 
 _REMOTE_STDERR_BYTES = 4096
 
 
-def _stdin_consumed(pid: int, size: int) -> bool:
-    """Whether process `pid` has read `size` bytes of its stdin file (`pos` in Linux
-    `/proc/<pid>/fdinfo/0`); `False` when that cannot be read or parsed, so a caller keeps
-    treating the upload as running."""
+# While playback is active the upload is paced to about 8 Mbps: it shares a 100 Mbps uplink with
+# Jellyfin streams. Idle, it runs at full speed.
+_REMOTE_PLAYBACK_BYTES_PER_S = 1024 * 1024
+_REMOTE_CHUNK_BYTES = 64 * 1024
+_REMOTE_WRITER_JOIN_S = 5.0
+_pace_sleep = time.sleep     # the writer's only sleep; a seam for tests
+
+
+def _upload_wav(src: BinaryIO, stdin: BinaryIO, throttle: threading.Event,
+                uploaded: threading.Event) -> None:
+    """Writer thread: copy `src` to `stdin` in `_REMOTE_CHUNK_BYTES` pieces, sleeping after each
+    one while `throttle` is set so the rate stays under `_REMOTE_PLAYBACK_BYTES_PER_S` (a flag
+    change applies from the next chunk), then close both. `uploaded` is set only once every
+    chunk was written and flushed and `stdin.close()` succeeded: the whole wav reached ssh's
+    stdin pipe (whether the remote command read all of it is the dispatcher's to check). A read or write error (a write fails once ssh has exited or been killed) ends the
+    upload quietly with `uploaded` unset."""
     try:
-        with open(f"/proc/{pid}/fdinfo/0", encoding="ascii") as fh:
-            for line in fh:
-                if line.startswith("pos:"):
-                    return int(line.split()[1]) >= size
-    except (OSError, ValueError, IndexError):
+        with src:
+            while chunk := src.read(_REMOTE_CHUNK_BYTES):
+                stdin.write(chunk)
+                stdin.flush()
+                if throttle.is_set():
+                    _pace_sleep(len(chunk) / _REMOTE_PLAYBACK_BYTES_PER_S)
+        stdin.close()
+        uploaded.set()
+    except OSError:
         pass
-    return False
+    finally:
+        try:
+            stdin.close()
+        except OSError:
+            pass
+
+
+def _set_throttle(throttle: threading.Event, should_abort: Callable[[], bool]) -> None:
+    if should_abort():
+        throttle.set()
+    else:
+        throttle.clear()
 
 
 def _remote_transcribe(wav: Path, host: str, model: str, timeout_s: float,
@@ -411,31 +440,49 @@ def _remote_transcribe(wav: Path, host: str, model: str, timeout_s: float,
     wav on stdin, SRT on stdout) and return `(srt, note)`: the SRT recomposed from its usable
     cues (`_usable_srt`). `srt` is `None` whenever the result is not usable (non-zero exit,
     timeout, ssh failure, output over `_REMOTE_MAX_SRT_BYTES` or not a parseable SRT with a
-    usable cue, or `should_abort` firing before or during the upload, which shares the uplink
-    with Jellyfin); the caller then transcribes locally. Once ssh has read the whole wav
-    (`_stdin_consumed`) playback no longer aborts the remote computation. Exit 75 means
-    paused or no idle GPU."""
-    if should_abort is not None and should_abort():
-        return None, "playback active"
+    usable cue, or the whole wav was not uploaded: a result on a truncated upload is discarded
+    even with exit 0); the caller then transcribes locally. Playback never skips or aborts this tier,
+    since the local tiers are worse during playback. Instead, while `should_abort()` is true
+    (polled every `_ABORT_POLL_S` until the upload ends) the upload, which shares the uplink with
+    Jellyfin, is paced to `_REMOTE_PLAYBACK_BYTES_PER_S`. Exit 75 means paused or no idle GPU."""
     cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
            "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=4",
            "--", host, f"model={model}", "lang=en"]
+    throttle = threading.Event()
+    uploaded = threading.Event()
+    if should_abort is not None:
+        _set_throttle(throttle, should_abort)
     temps: list[Path] = []
     proc: subprocess.Popen | None = None
+    writer: threading.Thread | None = None
     try:
         for suffix in (".srt", ".err"):
             fd, name = tempfile.mkstemp(suffix=suffix, prefix="subverify_remote_", dir=wav.parent)
             os.close(fd)
             temps.append(Path(name))
         out_path, err_path = temps
+        src: BinaryIO | None = None
         try:
-            with open(wav, "rb") as stdin, open(out_path, "wb") as out_fh, \
-                    open(err_path, "wb") as err_fh:
-                wav_size = os.fstat(stdin.fileno()).st_size
-                proc = subprocess.Popen(cmd, stdin=stdin, stdout=out_fh, stderr=err_fh)
+            src = open(wav, "rb")
+            with open(out_path, "wb") as out_fh, open(err_path, "wb") as err_fh:
+                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=out_fh, stderr=err_fh)
         except OSError as exc:
+            if src is not None:
+                src.close()
             return None, _short(f"ssh failed to start: {exc}")
-        uploaded = False
+        assert proc.stdin is not None
+        thread = threading.Thread(target=_upload_wav, args=(src, proc.stdin, throttle, uploaded),
+                                  name="subverify-upload", daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:
+            src.close()
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            return None, "upload thread failed to start"
+        writer = thread
         deadline = time.monotonic() + timeout_s
         while True:
             try:
@@ -446,19 +493,17 @@ def _remote_transcribe(wav: Path, host: str, model: str, timeout_s: float,
                     return None, "output over 8 MiB"
                 if time.monotonic() >= deadline:
                     return None, f"timeout after {timeout_s:g}s"
-                if should_abort is not None and not uploaded:
-                    uploaded = _stdin_consumed(proc.pid, wav_size)
-                    if not uploaded and should_abort():
-                        # Re-read: the upload may have finished (or ssh exited) during the
-                        # playback request.
-                        uploaded = proc.poll() is not None or _stdin_consumed(proc.pid, wav_size)
-                        if not uploaded:
-                            return None, "aborted: playback started"
+                if should_abort is not None and writer.is_alive():
+                    _set_throttle(throttle, should_abort)
         if rc != 0:
             with open(err_path, "rb") as err_in:
                 err_text = err_in.read(_REMOTE_STDERR_BYTES).decode(errors="replace")
             lines = [ln.strip() for ln in err_text.splitlines() if ln.strip()]
             return None, _short(f"rc {rc}: {lines[0]}") if lines else f"rc {rc}"
+        # ssh exited, so the pipe's read end is closed: the writer finishes or hits EPIPE promptly.
+        writer.join(timeout=_REMOTE_WRITER_JOIN_S)
+        if not uploaded.is_set():
+            return None, "upload incomplete"
         if out_path.stat().st_size > _REMOTE_MAX_SRT_BYTES:
             return None, "output over 8 MiB"
         usable = _usable_srt(out_path.read_text(encoding="utf-8", errors="replace"))
@@ -470,6 +515,9 @@ def _remote_transcribe(wav: Path, host: str, model: str, timeout_s: float,
             if proc.poll() is None:
                 proc.kill()
             proc.wait()
+        if writer is not None:
+            # Killing ssh closed the pipe's read end, so a blocked write fails and the writer exits.
+            writer.join(timeout=_REMOTE_WRITER_JOIN_S)
         for path in temps:
             path.unlink(missing_ok=True)
 
