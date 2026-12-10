@@ -436,7 +436,7 @@ def _set_throttle(throttle: threading.Event, should_abort: Callable[[], bool]) -
 def _remote_transcribe(wav: Path, host: str, model: str, timeout_s: float,
                        should_abort: Callable[[], bool] | None = None
                        ) -> tuple[str | None, str]:
-    """Send `wav` to the SSH forced-command dispatcher `host` (`ssh host model=M lang=en`,
+    """Send `wav` to the SSH forced-command dispatcher `host` (`ssh host model=M lang=en wait=0`,
     wav on stdin, SRT on stdout) and return `(srt, note)`: the SRT recomposed from its usable
     cues (`_usable_srt`). `srt` is `None` whenever the result is not usable (non-zero exit,
     timeout, ssh failure, output over `_REMOTE_MAX_SRT_BYTES` or not a parseable SRT with a
@@ -444,10 +444,12 @@ def _remote_transcribe(wav: Path, host: str, model: str, timeout_s: float,
     even with exit 0); the caller then transcribes locally. Playback never skips or aborts this tier,
     since the local tiers are worse during playback. Instead, while `should_abort()` is true
     (polled every `_ABORT_POLL_S` until the upload ends) the upload, which shares the uplink with
-    Jellyfin, is paced to `_REMOTE_PLAYBACK_BYTES_PER_S`. Exit 75 means paused or no idle GPU."""
+    Jellyfin, is paced to `_REMOTE_PLAYBACK_BYTES_PER_S`. `wait=0` asks the dispatcher to exit
+    75 at once, before reading the upload, when it is busy (job lock held or no idle GPU) instead
+    of queueing, so a busy server costs seconds and the local tiers take over."""
     cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
            "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=4",
-           "--", host, f"model={model}", "lang=en"]
+           "--", host, f"model={model}", "lang=en", "wait=0"]
     throttle = threading.Event()
     uploaded = threading.Event()
     if should_abort is not None:
@@ -495,11 +497,11 @@ def _remote_transcribe(wav: Path, host: str, model: str, timeout_s: float,
                     return None, f"timeout after {timeout_s:g}s"
                 if should_abort is not None and writer.is_alive():
                     _set_throttle(throttle, should_abort)
+        with open(err_path, "rb") as err_in:
+            err_text = err_in.read(_REMOTE_STDERR_BYTES).decode(errors="replace")
+        err_line = next((ln.strip() for ln in err_text.splitlines() if ln.strip()), "")
         if rc != 0:
-            with open(err_path, "rb") as err_in:
-                err_text = err_in.read(_REMOTE_STDERR_BYTES).decode(errors="replace")
-            lines = [ln.strip() for ln in err_text.splitlines() if ln.strip()]
-            return None, _short(f"rc {rc}: {lines[0]}") if lines else f"rc {rc}"
+            return None, _short(f"rc {rc}: {err_line}") if err_line else f"rc {rc}"
         # ssh exited, so the pipe's read end is closed: the writer finishes or hits EPIPE promptly.
         writer.join(timeout=_REMOTE_WRITER_JOIN_S)
         if not uploaded.is_set():
@@ -509,7 +511,9 @@ def _remote_transcribe(wav: Path, host: str, model: str, timeout_s: float,
         usable = _usable_srt(out_path.read_text(encoding="utf-8", errors="replace"))
         if usable is None:
             return None, "rc 0 but output is not a usable SRT"
-        return usable, "ok"
+        # A warning on exit 0 (for example "subtitles may be incomplete") stays in the note, which
+        # the caller records: the transcript is still used, as the local tiers can drop words too.
+        return usable, _short(f"ok, {err_line}") if err_line else "ok"
     finally:
         if proc is not None:
             if proc.poll() is None:

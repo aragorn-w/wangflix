@@ -631,7 +631,8 @@ def test_remote_transcribe_returns_the_srt_and_sends_model_lang_host_and_the_wav
     assert _cues(text) == _cues(_REMOTE_SRT)
     args = (tmp_path / "ssh-args").read_text().split("\n")[:-1]
     assert args == ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30",
-                    "-o", "ServerAliveCountMax=4", "--", "gpu-box", "model=cohere-transcribe-2", "lang=en"]
+                    "-o", "ServerAliveCountMax=4", "--", "gpu-box", "model=cohere-transcribe-2", "lang=en",
+                    "wait=0"]
     assert (tmp_path / "ssh-stdin").read_bytes() == wav.read_bytes()
     _assert_no_remote_leftovers(tmp_path, wav)
 
@@ -1569,4 +1570,17 @@ def test_remote_transcribe_playback_starting_mid_upload_paces_the_rest_and_the_w
     assert (tmp_path / "ssh-stdin").read_bytes() == wav.read_bytes()
     assert abort.call_count >= 2
     assert sleeps and all(s > 0 for s in sleeps)
+    _assert_no_remote_leftovers(tmp_path, wav)
+
+
+def test_remote_transcribe_a_warning_on_exit_0_keeps_the_srt_and_goes_into_the_note(tmp_path, fake_ssh):
+    fake_ssh("cat > /dev/null\n"
+             "echo 'whisper-job: warning - one or more chunks failed; subtitles may be incomplete' >&2\n"
+             "printf '%s' '1\n00:00:00,000 --> 00:00:01,000\nHi.\n'")
+    wav = _remote_wav(tmp_path)
+
+    text, note = sv._remote_transcribe(wav, "gpu-box", "m", 30.0)
+
+    assert text is not None and _cues(text) == _cues(_REMOTE_SRT)
+    assert note == "ok, whisper-job: warning - one or more chunks failed; subtitles may be incomplete"
     _assert_no_remote_leftovers(tmp_path, wav)
