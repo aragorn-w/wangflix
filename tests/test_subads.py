@@ -378,6 +378,55 @@ def test_an_angle_bracketed_address_alone_at_the_edge_is_dropped():
     assert clean_cue("<jane@example.com>", EDGE_LAST) is None
 
 
+# --- a ripper's language label ("-- English --") as a whole first/last cue ---
+
+LANGUAGE_LABELS = [
+    "-- English --", "== ENGLISH ==", "~~ Español ~~", "-- Português --", "==English==", "## Deutsch ##",
+    "-- 日本語 --",
+    "-- English --\n-- Español --", "-- English --\n",
+]
+LANGUAGE_DIALOGUE = [
+    "English", "English.", "English?", "Do you speak English?", "[English]", "[in English]",
+    "(speaking Spanish)", "English, please.", "- English", "English -", "- English -", "*ENGLISH*",
+    "# Deutsch #", "Español", "-- Klingon --", "-- English --.", "-- English and French --",
+    "-- English, please --", "[-- English --]",
+    # the "subtitles" shapes are not labels: they are dialogue or a speaker line
+    "English Subtitles", "English subtitles.", "-- English subs --", "- French subtitles",
+    "English subtitles\nare available in the settings.",
+    # a label beside any other text is left alone
+    "Last line of dialogue.\n-- English --", "-- English --\nFirst line of dialogue.", "Hello.\nEnglish, please.",
+    # a qualifier or any other word makes it no label
+    "-- English SDH --", "-- English (laughs) --", "-- English (not French) --", "-- English (US) --",
+    "==English Forced==", "-- Português (Brazil) --", "-- English CC --",
+    # braces are visible text in WebVTT, though `_plain` strips them for ASS: a braces-only line is other text
+    "-- English --\n{What did she say?}", "-- English -- {What did she say?}", "{What did she say?} -- English --",
+    # no markup is removed: "{...}" is visible text in WebVTT and "<i>" is in ASS, and a cue does not say which it is
+    "<i>-- English --</i>", '<font color="#ffffff"><i>-- English --</i></font>', "<c.yellow>-- English --</c>",
+    "<b>-- English --</b>\n<i>-- Español --</i>",
+    "-- English -- {\\server\\share}", "-- English {\\i1}--", "-- English --{\\an8}", "{\\server\\share} -- English --",
+    "{\\an8}-- English --", "{\\an8}<i>-- English --</i>", "<i>{\\an8}-- English --</i>", "{\\an8}{\\pos(10,20)}-- English --",
+    "{\\an8}{What did she say?}-- English --",
+]
+
+
+@pytest.mark.parametrize("text", LANGUAGE_LABELS)
+@pytest.mark.parametrize("pos", [EDGE_FIRST, EDGE_LAST], ids=["first", "last"])
+def test_a_cue_of_decorated_language_labels_only_is_dropped_at_the_edges(text, pos):
+    assert clean_cue(text, pos) is None
+
+
+@pytest.mark.parametrize("text", LANGUAGE_LABELS)
+@pytest.mark.parametrize("pos", [None, MID], ids=["no-position", "mid-track"])
+def test_a_language_label_stays_in_the_middle_of_a_track_and_without_a_position(text, pos):
+    assert clean_cue(text, pos) == text
+
+
+@pytest.mark.parametrize("text", LANGUAGE_DIALOGUE)
+@pytest.mark.parametrize("pos", [None, MID, EDGE_FIRST, EDGE_LAST], ids=["no-position", "mid-track", "first", "last"])
+def test_anything_but_a_whole_cue_of_labels_is_kept_everywhere(text, pos):
+    assert clean_cue(text, pos) == text
+
+
 def test_a_label_beats_a_tail():
     assert clean_cue("Sync by Jo / Ripped By Kay", MID) is None
     assert clean_cue("Hello.\nRipped By jo.smith", MID) == "Hello."
@@ -768,6 +817,64 @@ def test_a_contact_cue_goes_at_the_edge_but_the_same_cue_mid_track_stays():
     assert strip_ad_cues(mid)[0] is mid
 
 
+def test_a_language_label_as_the_final_cue_is_removed_and_reported_but_stays_mid_track():
+    last = _srt(*_body(10), (10, 11, "-- English --"))
+    out, removed = strip_ad_cues(last)
+    assert _texts(out) == [f"Line number {i}." for i in range(10)]
+    assert removed == ["-- English -- [edge:language_label]"]
+
+    mid = _srt(*_body(5), (5, 6, "-- English --"), *_body(13)[6:])
+    assert strip_ad_cues(mid) == (mid, [])
+
+
+@pytest.mark.parametrize("label_first", [True, False], ids=["label-first", "label-last"])
+@pytest.mark.parametrize("at_end", [True, False], ids=["last-cues", "first-cues"])
+def test_a_dropped_language_label_seeds_no_credit_run_and_a_same_timed_spoken_cue_survives(label_first, at_end):
+    pair = [(100.0, 101.0, "-- English --"), (100.0, 101.0, "English")] if at_end else \
+        [(0.0, 1.0, "-- English --"), (0.0, 1.0, "English")]
+    if not label_first:
+        pair.reverse()
+    body = [(10.0 + i, 11.0 + i, f"Line number {i}.") for i in range(8)]
+    out = [c[2] for c in clean_track(body + pair if at_end else pair + body)]
+    texts = [c[2] for c in body]
+    assert out == (texts + ["English"] if at_end else ["English"] + texts)
+
+
+def test_a_label_in_a_cue_with_a_question_leaves_the_cue_and_the_answer_to_it_alone():
+    # the cue holds other text, so it is no label cue: it comes back as it is, and the bare
+    # address after it still answers its question
+    body = [(i * 10.0, i * 10 + 1.0, f"Line {i}.") for i in range(3)]
+    ask = [(30.0, 31.0, "-- English --\nWhere should I send it?"), (32.0, 33.0, "alice@example.com")]
+    tail = [(40.0, 41.0, "Thanks.")]
+    assert CuePos(3, 6).at_edge and CuePos(4, 6).at_edge
+    cues = body + ask + tail
+    assert clean_track(cues) == cues
+
+
+def test_dropping_a_label_cue_never_changes_what_the_next_cue_sees():
+    body = [(i * 10.0, i * 10 + 1.0, f"Line {i}.") for i in range(4)]
+    label = [(40.0, 41.0, "-- English --")]
+    ask = [(42.0, 43.0, "Where should I send it?"), (44.0, 45.0, "alice@example.com")]
+    assert CuePos(4, 7).at_edge
+    assert [c[2] for c in clean_track(body + label + ask)] == [c[2] for c in body + ask]
+
+
+def test_a_label_cue_between_a_question_and_a_bare_address_leaves_the_address_judged_as_before():
+    # Pinned from the code before the label rule (loaded from git HEAD): it kept the question and
+    # the label cue and dropped the address, which no longer follows the question. The label rule
+    # drops the label cue and nothing else, so the address is still judged against the label cue
+    # (not the question) and is dropped as a bare contact.
+    body = [(i * 10, i * 10 + 1, f"Line {i}.") for i in range(4)]
+    cues = body + [(40, 41, "Where should I send it?"), (42, 43, "-- English --"), (44, 45, "alice@example.com")]
+    assert all(CuePos(i, 7).at_edge for i in (4, 5, 6))
+    before = ["Line 0.", "Line 1.", "Line 2.", "Line 3.", "Where should I send it?", "-- English --"]
+    assert [c[2] for c in clean_track([(float(a), float(b), t) for a, b, t in cues])] == before[:-1]
+
+    out, removed = strip_ad_cues(_srt(*cues))
+    assert _texts(out) == before[:-2] + ["Where should I send it?"]
+    assert removed == ["-- English -- [edge:language_label]", "alice@example.com [edge:bare_contact]"]
+
+
 def test_the_neighbour_rules_work_on_parsed_timings():
     text = _srt((0, 1, "Hello."), (1, 2, "Captioning sponsored by\n20th CENTURY FOX TELEVISION"),
                 (2, 3, "Brought to you by the\nVOLKSWAGEN Sign Then Drive\nevent, where you can"),
@@ -876,6 +983,15 @@ def test_an_all_caps_credit_is_cut_from_an_event_and_a_contact_beside_it_is_left
     assert removed[-1] == "JANE ROE RIPPED BY XYZ [track:credit_run]"
 
 
+def test_any_markup_beside_a_label_keeps_the_cue():
+    # which markup is real depends on the format: braces are visible text in WebVTT, "<i>" in ASS
+    for kept in ("{\\an8}-- English --", "-- English -- {\\server\\share}", "-- English {\\i1}--", "<i>-- English --</i>"):
+        text = _srt((0, 1, kept), *_body(12)[1:])
+        assert strip_ad_cues(text) == (text, [])
+        ass = _ass((1, 2, kept), *_ass_body(8))
+        assert strip_ad_events(ass) == (ass, [])
+
+
 def test_soft_breaks_count_as_line_breaks_and_unrelated_events_keep_theirs():
     text = _ass((1, 2, "Captioned by Jo\\nWe have to go."), (3, 4, "Soft\\nbreak stays."), *_ass_body(6))
     out, _ = strip_ad_events(text)
@@ -975,6 +1091,23 @@ def test_an_all_caps_credit_is_cut_from_a_cue_payload_and_the_rest_of_the_file_i
 
     assert out == _vtt(("x", 1, 2, "align:left", "<i>WHAT HAPPENED</i>"), *_vtt_body(8))
     assert removed == ["RIPPED BY XYZ [tail:ripped_by_caps]"]
+
+
+def test_braces_in_a_webvtt_cue_are_text_so_a_label_beside_them_is_not_a_label_cue():
+    body = _vtt_body(8)
+    text = _vtt(("l", 1, 2, None, "-- English --\n{What did she say?}"), *body)
+    assert strip_ad_vtt(text) == (text, [])
+
+    for visible in ("-- English -- {What did she say?}", "-- English -- {\\server\\share}", "-- English {\\i1}--",
+                    "{\\server\\share} -- English --", "{\\an8}-- English --"):
+        inline = _vtt(("l", 1, 2, None, visible), *body)
+        assert strip_ad_vtt(inline) == (inline, [])
+
+    out, removed = strip_ad_vtt(_vtt(("l", 1, 2, None, "-- English --"), *body))
+    assert out == _vtt(*body) and removed == ["-- English -- [edge:language_label]"]
+    for tagged in ("<c.yellow>-- English --</c>", "<i>-- English --</i>"):   # markup keeps the line, as in native ASS
+        text = _vtt(("l", 1, 2, None, tagged), *body)
+        assert strip_ad_vtt(text) == (text, [])
 
 
 def test_a_cue_without_an_identifier_and_crlf_line_endings_are_handled():

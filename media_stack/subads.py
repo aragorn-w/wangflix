@@ -41,6 +41,12 @@ shares the exact timing of a dropped credit cue. A bare contact cue that answers
 the cue before it ("Where should I send it?" / "jane@example.com") is dialogue and stays, even
 when the address is a named site's.
 
+Last of all, a first/last EDGE cue that no other rule changed and that is made only of ripper
+language labels ("-- English --", "== ESPAÑOL ==": one language name, nothing else, between two
+runs of 2+ decoration characters) is dropped whole. It seeds no credit run and moves no neighbour.
+Known residual: a label that shares its cue with any other text, or carries a qualifier ("-- English
+SDH --") or any markup ("<i>-- English --</i>", "{\\an8}-- English --"), stays.
+
 Known residual: a spoken sentence wrapped so that a line starts with "uploaded by NAME" and
 names a promo site ("You can see it was\nuploaded by John to RARBG.") loses that line, because
 a credit line also starts that way. No such dialogue occurs in the surveyed subtitles.
@@ -282,6 +288,30 @@ def _bare_contact(plain: str) -> bool:
     return bool(URL_RE.fullmatch(s) or EMAIL_RE.fullmatch(s))
 
 
+# A ripper's language label ("-- English --"): ONE language name between runs of 2+ decoration
+# characters on BOTH sides, with only spaces around it. Nothing else may be on the line (no
+# qualifier: "-- English SDH --" and "-- English (laughs) --" are kept), so no sentence punctuation
+# can occur, and "English", "- English -" or "[in English]" never match.
+_LANGUAGES = (
+    r"english|spanish|espa[nñ]ol|french|fran[cç]ais|german|deutsch|italian|italiano|"
+    r"portuguese|portugu[eê]s|dutch|nederlands|swedish|svenska|norwegian|norsk|danish|dansk|"
+    r"finnish|suomi|polish|polski|czech|[cč]e[sš]tina|hungarian|magyar|romanian|rom[aâ]n[aă]|"
+    r"greek|ελληνικά|turkish|t[uü]rk[cç]e|russian|русский|ukrainian|українська|arabic|العربية|"
+    r"hebrew|עברית|hindi|हिन्दी|japanese|日本語|korean|한국어|chinese|中文|indonesian|malay|"
+    r"bahasa\s+(?:indonesia|melayu)|thai|ไทย|vietnamese|ti[eế]ng\s+vi[eệ]t"
+)
+_LABEL_DECORATION = r"[-=~*#_]{2,}"
+_LANGUAGE_LABEL_RE = re.compile(
+    _LABEL_DECORATION + r"\s*(?:" + _LANGUAGES + r")\s*" + _LABEL_DECORATION, re.I)
+MAX_LANGUAGE_LABEL = 60   # the longest label is far shorter; this bounds the work per line
+
+
+def _language_label(line: str) -> bool:
+    """The whole line, as written, is a decorated language label (see `_LANGUAGE_LABEL_RE`)."""
+    s = line.strip()
+    return len(s) <= MAX_LANGUAGE_LABEL and _LANGUAGE_LABEL_RE.fullmatch(s) is not None
+
+
 def _short(plain: str) -> bool:
     """Credit-shaped: at most 10 words and no ; or ? (credits end in "Enjoy!" but never ask); the
     `;` of an `&amp;` entity does not count."""
@@ -488,10 +518,34 @@ def _caps_pass(text: str, pos: CuePos | None) -> tuple[str | None, list[tuple[st
     return _clean(text, pos, caps_only=True)
 
 
+def _label_pass(text: str, pos: CuePos | None) -> tuple[str | None, list[tuple[str, str]]]:
+    """A first/last EDGE cue made only of language labels (`_language_label`) is dropped whole. It
+    is a whole-cue rule applied last, like `_caps_pass`: a label next to any other text is left
+    alone, and a dropped label cue seeds no credit run and changes what no neighbour sees. A line is
+    judged exactly as written, with no markup removed (not through `_plain`): which markup is real
+    depends on the format ("{...}" is visible text in WebVTT, "<i>" in ASS), and a cue does not say
+    which it came from. Only a line blank as written is skipped, so a line with any other text, or
+    any markup, keeps the cue."""
+    if pos is None or not pos.at_edge:
+        return text, []
+    labels = [ln.strip() for ln in re.split(r"\r?\n", text) if ln.strip()]
+    if labels and all(_language_label(ln) for ln in labels):
+        return None, [("edge:language_label", ln) for ln in labels]
+    return text, []
+
+
+def _final_pass(text: str, pos: CuePos | None) -> tuple[str | None, list[tuple[str, str]]]:
+    """What is applied last, to a first/last EDGE cue no other rule changed: the all-caps ripper
+    tail, then a cue of language labels only. The two never apply to the same cue (a cue the first
+    changes is not made only of labels)."""
+    new, removed = _caps_pass(text, pos)
+    return (new, removed) if new != text else _label_pass(text, pos)
+
+
 def clean_cue(text: str, pos: CuePos | None = None) -> str | None:
     """Remove inserted credit/promo lines or fragments from one cue's text."""
     new = _clean(text, pos)[0]
-    return _caps_pass(text, pos)[0] if new == text else new
+    return _final_pass(text, pos)[0] if new == text else new
 
 
 # --------------------------------------------------------------- track level
@@ -573,10 +627,10 @@ def _track(cues: Iterable[tuple[float, float, str]]) -> tuple[
                 todo.append(i)
 
     # Last, and only on a cue nothing else touched, so that no other rule (nor a neighbour) ever
-    # sees a cue the all-caps tail has edited.
+    # sees a cue the all-caps tail has edited or a label cue has dropped.
     for i, r in enumerate(res):
         if r is not None and r == cues[i][2] and len(r) <= MAX_CUE_CHARS and CuePos(i, n).at_edge:
-            res[i], more = _caps_pass(r, CuePos(i, n))
+            res[i], more = _final_pass(r, CuePos(i, n))
             removed[i].extend(more)
     return res, removed
 
