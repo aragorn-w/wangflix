@@ -66,7 +66,7 @@ def _run_gate(tmp_path, monkeypatch, *, embedded=(), sidecars=()):
          patch.object(cs, "extract_track", side_effect=_extract), \
          patch.object(cs, "count_subtitle_lines",
                       side_effect=lambda p: lines_by_content[Path(p).read_text()]), \
-         patch.object(cs, "clean_srt_text", side_effect=lambda t: t), \
+         patch.object(cs, "clean_srt_text", side_effect=lambda t, **_: t), \
          patch.object(cs, "run_ffsubsync", return_value=False), \
          patch.object(cs, "original_language_for", return_value=None), \
          patch.object(cs, "get_audio_lang_pref", return_value=({"eng"}, "eng", False)), \
@@ -186,7 +186,7 @@ def _run_collision(tmp_path, monkeypatch, *, stem, embedded=(), sidecars=(), for
          patch.object(cs, "extract_track", side_effect=_extract), \
          patch.object(cs, "ass_to_srt", side_effect=_convert), \
          patch.object(cs, "count_subtitle_lines", side_effect=_count), \
-         patch.object(cs, "clean_srt_text", side_effect=lambda t: t), \
+         patch.object(cs, "clean_srt_text", side_effect=lambda t, **_: t), \
          patch.object(cs, "run_ffsubsync", side_effect=_sync), \
          patch.object(cs, "original_language_for", return_value=None), \
          patch.object(cs, "get_audio_lang_pref", return_value=({"eng"}, "eng", False)), \

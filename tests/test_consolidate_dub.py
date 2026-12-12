@@ -232,6 +232,47 @@ def test_the_dub_split_follows_is_anime(tmp_path, anime):
     assert (run.remuxes[0]["dub"] is not None) is anime
 
 
+# --- third-party credit cues never reach a muxed track, whichever path the text took ---
+
+CREDIT = "Sync & corrections by nickone\nwww.addic7ed.com"
+SIGN = "Stay out of the forest, it is not safe here."
+
+
+def _credited(text):
+    return _srt(CREDIT, text)
+
+
+def _assert_no_credit(text):
+    assert "addic7ed" not in text and "nickone" not in text
+
+
+def test_credit_cues_are_stripped_from_the_main_dub_and_forced_sidecars_and_logged(tmp_path):
+    result, run, _ = _full_pass(tmp_path, sidecars=[
+        (".en.srt", _credited(MAIN)), (".en.dub.srt", _credited(DUB)), (".en.forced.srt", _credited(SIGN))])
+
+    assert result["status"] == "FIXED"
+    [remux] = run.remuxes
+    for track, line in (("main", MAIN), ("dub", DUB), ("forced", SIGN)):
+        _assert_no_credit(remux[track])
+        assert line in remux[track] and remux[track].count("-->") == 1, track
+    log = (tmp_path / "consolidate.log").read_text()
+    assert log.count("ad-strip:") == 3 and "main subtitle of" in log
+    assert "dub sidecar" in log and "forced sidecar" in log
+
+
+def test_credit_cues_are_stripped_from_embedded_forced_and_dub_tracks(tmp_path):
+    result, run, _ = _full_pass(tmp_path, embedded=[
+        ("English", _credited(MAIN)), ("English SDH", _credited(DUB)), ("Forced", _credited(SIGN))])
+
+    assert result["status"] == "FIXED"
+    [remux] = run.remuxes
+    for track, line in (("main", MAIN), ("dub", DUB), ("forced", SIGN)):
+        _assert_no_credit(remux[track])
+        assert line in remux[track], track
+    log = (tmp_path / "consolidate.log").read_text()
+    assert "embedded forced track" in log and "embedded dub track" in log
+
+
 # --- an already-processed dual file takes a new .en.dub.srt without being reprocessed ---
 
 MAIN_SUB = _sub(3, "English", default=1)

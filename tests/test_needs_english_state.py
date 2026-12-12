@@ -128,7 +128,7 @@ def test_fixed_via_process_locked_clears_tracker_entry(tmp_path, monkeypatch):
          patch.object(cs, "find_sidecar_subs", return_value=[]), \
          patch.object(cs, "extract_track", side_effect=_fake_extract), \
          patch.object(cs, "count_subtitle_lines", return_value=10), \
-         patch.object(cs, "clean_srt_text", side_effect=lambda t: t), \
+         patch.object(cs, "clean_srt_text", side_effect=lambda t, **_: t), \
          patch.object(cs, "run_ffsubsync", return_value=False), \
          patch.object(cs, "original_language_for", return_value=None), \
          patch.object(cs, "get_audio_lang_pref", return_value=({"eng"}, "eng", False)), \

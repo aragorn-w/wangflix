@@ -3,8 +3,11 @@
 clean it, and remux it as the only English subtitle (a real Forced track is kept; a file
 keeping both Japanese and English audio, if anime, also gets an "English (dub)" subtitle).
 
-Usage: consolidate-subs.py <file> | --scan <dir> [--jobs N]
+Usage: consolidate-subs.py <file> | --scan <dir> [--jobs N] | --strip-ads FILE...
 Exit codes: 0 ok/skip, 1 hard fail.
+
+--strip-ads removes third-party ad/credit text (media_stack/subads.py) from the subtitles of
+files that were already processed, remuxing only the tracks that change.
 """
 from __future__ import annotations
 import argparse, hashlib, json, os, re, shutil, signal, subprocess, sys, tempfile, time
@@ -26,8 +29,8 @@ from media_stack.config import (  # noqa: E402
 )
 from media_stack.lang import is_english_tag  # noqa: E402
 from media_stack.probe import (  # noqa: E402
-    already_processed, duration_shortfall, file_key, parse_duration, probe,
-    real_video_streams,
+    CONSOLIDATED_TAG, NORMALIZED_TAG, already_processed, duration_shortfall, file_key,
+    parse_duration, probe, real_video_streams,
 )
 from media_stack.fileid import (  # noqa: E402
     Identity, file_identity, identity_from_stat, identity_matches,
@@ -45,8 +48,11 @@ from media_stack.subtitles import (  # noqa: E402
 )
 from media_stack.sublang import classify_candidate  # noqa: E402
 from media_stack.mux import (  # noqa: E402
-    ENG_DUB_TRACK_NAME, ENG_GENERATED_TRACK_NAME, ENG_TRACK_NAME, add_dub_subtitle, remux,
+    ENG_DUB_TRACK_NAME, ENG_GENERATED_TRACK_NAME, ENG_TRACK_NAME, SUB_EXTRA_FLAG_OPTIONS,
+    add_dub_subtitle, extract_webvtt, identify, plan_from_identify, read_track_tags, remux,
+    replace_subtitle_tracks, shared_tag_track_uids, tag_signature, write_tags_file,
 )
+from media_stack.subads import strip_ad_cues, strip_ad_events, strip_ad_vtt  # noqa: E402
 from media_stack.loudness import normalize_budget_s  # noqa: E402
 from media_stack.clients.jellyfin import JellyfinClient  # noqa: E402
 from media_stack.playback import is_playing_or_unknown  # noqa: E402
@@ -90,6 +96,18 @@ def log(msg: str) -> None:
             fh.write(line + "\n")
     except Exception:
         pass
+
+
+def _log_ads_stripped(what: str, removed: list[str]) -> None:
+    """One line for the ad/credit text `clean_srt_text` removed from `what`."""
+    shown = " | ".join(r[:100] for r in removed[:8])
+    more = f" (+{len(removed) - 8} more)" if len(removed) > 8 else ""
+    log(f"ad-strip: {what}: removed {len(removed)}: {shown}{more}")
+
+
+def _clean_text(text: str, what: str) -> str:
+    """`clean_srt_text`, logging what it stripped as ad/credit text under the name `what`."""
+    return clean_srt_text(text, on_removed=lambda removed: _log_ads_stripped(what, removed))
 
 
 def _utc_now_iso() -> str:
@@ -170,7 +188,9 @@ def process_file(path_str: str, dry_run: bool = False) -> dict:
                 "detail": f"unhandled: {type(e).__name__}: {str(e)[:120]}"}
 
 
-def _process_file_inner(path_str: str, dry_run: bool = False) -> dict:
+def _process_file_inner(path_str: str, dry_run: bool = False, locked=None) -> dict:
+    """Guards and the per-file lock, then `locked(path, path_str, dry_run=...)` (default
+    `_process_locked`; `--strip-ads` passes its own)."""
     path = Path(path_str)
     if not path.is_file():
         return {"path": path_str, "status": "FAIL", "detail": "not a file"}
@@ -193,7 +213,7 @@ def _process_file_inner(path_str: str, dry_run: bool = False) -> dict:
         if not acquired:
             return {"path": path_str, "status": "SKIP",
                     "detail": "locked by other runner"}
-        return _process_locked(path, path_str, dry_run=dry_run)
+        return (locked or _process_locked)(path, path_str, dry_run=dry_run)
 
 
 def _kill_process_group(proc: subprocess.Popen, grace_s: float = 15.0) -> None:
@@ -278,7 +298,8 @@ def _normalize_audio_inline(path: Path, locked_path: Path | None = None) -> bool
 
 def _expose_tag_normalize(out: Path, path: Path, replacement: Path,
                           path_str: str, tag: bool = True,
-                          normalize: bool = True) -> tuple[dict | None, bool, bool | None]:
+                          normalize: bool = True,
+                          before_swap=None) -> tuple[dict | None, bool, bool | None]:
     """Swap the muxed `out` into `replacement`, stamp CONSOLIDATED_SUBS, optionally run
     inline normalization, all under the destination .mkv's lock (on .mp4 -> .mkv `path`'s
     lock does not cover the new file).
@@ -292,6 +313,9 @@ def _expose_tag_normalize(out: Path, path: Path, replacement: Path,
     caller to return, else None. `normalized` is None when normalization was not attempted
     (`normalize=False`, or an early result), else whether it succeeded. A failed tag is
     logged, not rolled back (state.json backstops idempotency).
+
+    `before_swap`, if given, runs after the duration check and immediately before the rename; a
+    dict it returns is a refusal: `out` is removed and that dict is the early result.
     """
     dest_lock = (acquire_file_lock(replacement) if replacement != path
                  else nullcontext(True))
@@ -313,6 +337,10 @@ def _expose_tag_normalize(out: Path, path: Path, replacement: Path,
             out.unlink(missing_ok=True)
             return ({"path": path_str, "status": "FAIL",
                      "detail": f"duration verify: {problem}"}, False, None)
+        refusal = before_swap() if before_swap is not None else None
+        if refusal is not None:
+            out.unlink(missing_ok=True)
+            return refusal, False, None
         # atomic same-filesystem rename: readers see the old file or the finished mux, never a partial one
         os.replace(out, replacement)
         if replacement != path and path.exists():
@@ -415,7 +443,10 @@ def _gate_embedded_forced(path: Path, forced: dict) -> _ForcedGate:
                     return _ForcedGate("accepted", None, info)
                 ftmp = fsrt
             return _ForcedGate(
-                "accepted", clean_srt_text(ftmp.read_text(encoding="utf-8", errors="replace")), info)
+                "accepted",
+                _clean_text(ftmp.read_text(encoding="utf-8", errors="replace"),
+                            f"embedded forced track {idx} in {path}"),
+                info)
         except OSError as exc:
             log(f"WARNING: embedded forced track {idx} in {path} could not be prepared: "
                 f"{type(exc).__name__}: {exc}; not used as the forced track")
@@ -1103,12 +1134,12 @@ def _embedded_candidate(path: Path, s: dict,
 # Japanese and English audio (the main track translates the Japanese). Never ffsubsync'd: a
 # release's CC track is timed to its release and a Whisper one to the dub audio itself.
 
-def _finish_dub(srt: Path) -> bool:
-    """Clean the UTF-8 SRT `srt` in place and strip its hearing-impaired annotations; False
-    (file unchanged) if no cue is left."""
+def _finish_dub(srt: Path, what: str) -> bool:
+    """Clean the UTF-8 SRT `srt` (named `what` in the log) in place and strip its
+    hearing-impaired annotations; False (file unchanged) if no cue is left."""
     try:
         text = strip_hi_annotations(
-            clean_srt_text(srt.read_text(encoding="utf-8", errors="replace")))
+            _clean_text(srt.read_text(encoding="utf-8", errors="replace"), what))
         if "-->" not in text:
             return False
         srt.write_text(text, encoding="utf-8")
@@ -1135,7 +1166,7 @@ def _dub_from_sidecar(sc_path: Path, workdir: Path) -> tuple[Path, Identity] | N
     except (OSError, subprocess.SubprocessError) as exc:   # _Unclassifiable is an OSError
         log(f"dub sidecar {sc_path} left in place: {exc}")
         return None
-    if local is None or not _finish_dub(local):
+    if local is None or not _finish_dub(local, f"dub sidecar {sc_path}"):
         log(f"dub sidecar {sc_path} left in place: could not be converted to SRT "
             f"or has no dialogue")
         return None
@@ -1152,7 +1183,7 @@ def _dub_srt(workdir: Path, sidecars: list[Path], embedded: list[_SubCandidate],
             consumed[sc_path] = got[1]
             return got[0]
     best = max(embedded, key=lambda c: c.score, default=None)
-    return best.path if best is not None and _finish_dub(best.path) else None
+    return best.path if best is not None and _finish_dub(best.path, "embedded dub track") else None
 
 
 def _verify_added_dub(out: Path, src_info: dict) -> str | None:
@@ -1377,6 +1408,14 @@ def _record_upgrade_rejected(key: str, prev: dict, rejection: dict) -> None:
             f"{type(exc).__name__}: {exc}")
 
 
+def _consolidated(info: dict, cur: tuple[int, int], prev: dict | None) -> bool:
+    """The file was processed by the pipeline: it has the CONSOLIDATED_SUBS tag, or a `fixed`
+    state entry for its current size and mtime (the tag write can fail after a good pass)."""
+    return bool(already_processed(info)
+                or (prev and prev.get("size") == cur[0] and prev.get("mtime") == cur[1]
+                    and prev.get("v") == PIPELINE_VERSION and prev.get("status") == "fixed"))
+
+
 def _generated_upgrade_check(path: Path, cur: tuple[int, int], prev: dict | None
                              ) -> tuple[_Upgrade | None, dict | None, dict | None]:
     """Should `path` (locked by the caller) have its generated English subtitle replaced by
@@ -1420,11 +1459,7 @@ def _generated_upgrade_check(path: Path, cur: tuple[int, int], prev: dict | None
         return None, None, None
 
     info = probe(path)
-    consolidated = bool(info and (
-        already_processed(info)
-        or (prev and prev.get("size") == cur[0] and prev.get("mtime") == cur[1]
-            and prev.get("v") == PIPELINE_VERSION and prev.get("status") == "fixed")))
-    if not info or not consolidated:
+    if not info or not _consolidated(info, cur, prev):
         return None, info, None
     gen_tracks = [s for s in info.get("streams", [])
                   if s.get("codec_type") == "subtitle"
@@ -1474,6 +1509,7 @@ def _generated_upgrade_check(path: Path, cur: tuple[int, int], prev: dict | None
             if srt_bytes is None:
                 notes.append(f"{sc.name}: could not be converted to SRT")
                 continue
+            # Judge only: the muxed bytes are cleaned (and logged) by the main pass.
             sc_text = clean_srt_text(srt_bytes.decode("utf-8", errors="replace"))
             verdict = sublang.score(sc_text)["verdict"]
             if verdict != "eng":
@@ -1670,6 +1706,38 @@ def _merge_state_fields(key: str, fallback: dict, fields: dict) -> None:
         return state
 
     mutate_state(STATE_FILE, _merge)
+
+
+def _put_state_entry(key: str, fields: dict, wrote: dict) -> None:
+    """`_merge_state_fields` that records in `wrote` the entry it left and the one it replaced, for
+    `_restore_state_entry` (`status: skip-tag` stands in if there was none)."""
+    def _merge(state: dict) -> dict:
+        wrote["prev"] = state.get(key)
+        wrote["new"] = state[key] = {**(state.get(key) or {"status": "skip-tag"}), **fields}
+        return state
+
+    mutate_state(STATE_FILE, _merge)
+
+
+def _restore_state_entry(key: str, wrote: dict) -> None:
+    """Undo `_put_state_entry` when the swap it was written for did not happen: only if the entry is
+    still the one written. Never raises (the entry then names a file that is not there, which the
+    next pass treats as changed)."""
+    if "new" not in wrote:
+        return
+
+    def _undo(state: dict) -> dict:
+        if state.get(key) == wrote["new"]:
+            if wrote["prev"] is None:
+                state.pop(key, None)
+            else:
+                state[key] = wrote["prev"]
+        return state
+
+    try:
+        mutate_state(STATE_FILE, _undo)
+    except Exception as exc:
+        log(f"WARNING: could not restore the state entry of {key} ({type(exc).__name__}: {exc})")
 
 
 def _retry_failed_normalize(path: Path, key: str, prev: dict | None,
@@ -2114,8 +2182,10 @@ def _process_locked(path: Path, path_str: str, dry_run: bool = False) -> dict:
                         log(f"WARNING: forced sidecar {fside} could not be converted to SRT; "
                             f"left in place, trying the next one")
                         continue
-                    fsrt.write_text(clean_srt_text(fsrt.read_text(encoding="utf-8", errors="replace")),
-                                    encoding="utf-8")
+                    fsrt.write_text(
+                        _clean_text(fsrt.read_text(encoding="utf-8", errors="replace"),
+                                    f"forced sidecar {fside}"),
+                        encoding="utf-8")
                     forced_srt_final = fsrt
                     consumed[fside] = fsnap.identity
                     break
@@ -2127,7 +2197,7 @@ def _process_locked(path: Path, path_str: str, dry_run: bool = False) -> dict:
 
         try:
             txt = chosen_srt.read_text(encoding="utf-8", errors="replace")
-            cleaned = clean_srt_text(txt)
+            cleaned = _clean_text(txt, f"main subtitle of {path}")
             chosen_srt.write_text(cleaned, encoding="utf-8")
         except Exception as e:
             return {"path": path_str, "status": "FAIL", "detail": f"clean failed: {e}"}
@@ -2275,6 +2345,267 @@ def _process_locked(path: Path, path_str: str, dry_run: bool = False) -> dict:
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+# --strip-ads: ad/credit text that an earlier pass left in an already-processed file. Only
+# the subtitle tracks that change are replaced; everything else is stream-copied.
+
+_FFPROBE_KINDS = {"video": "video", "audio": "audio", "subtitle": "subtitles"}   # -> mkvmerge's names
+_TRACK_FLAGS = ("default_track", "forced_track", "enabled_track", *SUB_EXTRA_FLAG_OPTIONS)
+
+
+def _present_tracks(info: dict) -> list[dict]:
+    """The streams of a `probe()` result that are tracks, in file order: the order of mkvmerge's
+    track list. Attachments are not, and neither is attached cover art, which ffprobe lists as a
+    video stream with `attached_pic` and mkvmerge lists as an attachment."""
+    return [s for s in info.get("streams", [])
+            if s.get("codec_type") != "attachment" and not (s.get("disposition") or {}).get("attached_pic")]
+
+
+def _marker_tags(info: dict) -> dict[str, str]:
+    tags = (info.get("format") or {}).get("tags") or {}
+    return {k.upper(): str(v) for k, v in tags.items() if k.upper() in (CONSOLIDATED_TAG, NORMALIZED_TAG)}
+
+
+def _track_signature(track: dict, codec: str | None = None) -> tuple:
+    """What must survive a rewrite of a track, from its `mkvmerge -J` entry: type, codec, language,
+    name, and every flag. `codec`: the codec the track has once rewritten (`S_TEXT/UTF8` for an
+    SRT, `S_TEXT/ASS` for ASS or SSA, which mkvmerge names by the file's script version, so the two
+    count as one). The language is the legacy code plus any BCP 47 tag with a region or script
+    (`en-GB`): a plain `en` that mkvmerge adds beside a legacy `eng` is the same language."""
+    p = track.get("properties") or {}
+    ietf = p.get("language_ietf")
+    return (track.get("type"), (codec or p.get("codec_id") or "").replace("S_TEXT/SSA", "S_TEXT/ASS"),
+            p.get("language"), ietf if ietf and "-" in ietf else None, p.get("track_name"),
+            tuple(bool(p.get(k, k == "enabled_track")) for k in _TRACK_FLAGS))
+
+
+def _container_signature(ident: dict) -> tuple:
+    return ([(a.get("file_name"), a.get("content_type"), a.get("size")) for a in ident.get("attachments") or []],
+            [c.get("num_entries") for c in ident.get("chapters") or []],
+            [g.get("num_entries") for g in ident.get("global_tags") or []])
+
+
+def _track_uid(track: dict):
+    return (track.get("properties") or {}).get("uid")
+
+
+def _verify_ad_strip_output(out: Path, src_ident: dict, src_info: dict, replaced: dict[int, str],
+                            src_tags: dict) -> str | None:
+    """Re-read `out` of an ad strip; the first mismatch with the source (`mkvmerge -J` and ffprobe
+    results, `src_tags` being `read_track_tags` of the source), else None: the same tracks in the
+    same order (type, codec, language, name, every flag; a `replaced` track ID now has the codec
+    ID it maps to), the same tags on every track, the same attachments, chapters and global
+    tags, and the CONSOLIDATED_SUBS / NORMALIZED_AUDIO values unchanged. The duration guard runs
+    in the swap."""
+    ident = identify(out)
+    if ident is None:
+        return "mkvmerge could not read the remuxed file"
+    src_tracks, out_tracks = src_ident["tracks"], ident.get("tracks") or []
+    if len(src_tracks) != len(out_tracks):
+        return "the track count changed"
+    for s, o in zip(src_tracks, out_tracks):
+        if _track_signature(o) != _track_signature(s, codec=replaced.get(s["id"])):
+            return f"track {s['id']} changed beyond its text"
+    if _container_signature(ident) != _container_signature(src_ident):
+        return "the attachments, chapters or global tags changed"
+    out_tags = read_track_tags(out)
+    if out_tags is None:
+        return "mkvextract could not read the track tags of the remuxed file"
+    for s, o in zip(src_tracks, out_tracks):
+        if tag_signature(src_tags.get(_track_uid(s), [])) != tag_signature(out_tags.get(_track_uid(o), [])):
+            return f"track {s['id']} lost or changed its tags"
+    info = probe(out)
+    if not info:
+        return "probe of the remuxed file failed"
+    if _marker_tags(info) != _marker_tags(src_info):
+        return "the CONSOLIDATED_SUBS or NORMALIZED_AUDIO tag changed"
+    return None
+
+
+_VTT_CODEC_ID = "S_TEXT/WEBVTT"
+_TEXT_KIND_EXT = {"srt": ".srt", "ass": ".ass", "vtt": ".vtt", "dvtt": ".vtt"}
+_TEXT_KIND_CODEC = {"srt": "S_TEXT/UTF8", "ass": "S_TEXT/ASS", "vtt": _VTT_CODEC_ID, "dvtt": _VTT_CODEC_ID}
+_TEXT_KIND_FILTER = {"srt": strip_ad_cues, "ass": strip_ad_events, "vtt": strip_ad_vtt, "dvtt": strip_ad_vtt}
+
+
+def _codec_id(track: dict) -> str:
+    return str((track.get("properties") or {}).get("codec_id") or "").upper()
+
+
+def _text_kind(stream: dict, track: dict) -> str | None:
+    """How a subtitle track is read and filtered: "vtt" (Matroska's `S_TEXT/WEBVTT`, which ffprobe
+    4.4 reports as codec "unknown" and ffmpeg cannot read, by mkvmerge's codec ID, read by
+    `mkvextract`), "dvtt" (the `D_WEBVTT/...` form ffmpeg writes, which `mkvextract` cannot read
+    and ffmpeg copies as WebVTT), "ass" (ASS/SSA) or "srt" (SubRip), else None (an image track)."""
+    if _codec_id(track).startswith(_VTT_CODEC_ID):
+        return "vtt"
+    codec = stream.get("codec_name")
+    if codec == "webvtt":
+        return "dvtt"
+    if codec in ASS_CODECS:
+        return "ass"
+    return "srt" if codec in TEXT_CODECS else None
+
+
+def _track_text(path: Path, stream: dict, track_id: int, kind: str, workdir: Path) -> str | None:
+    """The text of text subtitle track `track_id` of `path` with the file's own cue times: SubRip
+    and the `D_WEBVTT` form of WebVTT as ffmpeg copies them, ASS/SSA and `S_TEXT/WEBVTT` natively;
+    none is converted (the conversion to SRT drops events, cue settings and identifiers). None if
+    it cannot be read."""
+    local = _workfile(workdir, f"track{track_id}", _TEXT_KIND_EXT[kind])
+    if kind == "vtt":
+        ok = extract_webvtt(path, track_id, local)
+    else:
+        ok = extract_track(path, stream["index"], stream["codec_name"], local, keep_timestamps=True)
+    if not ok:
+        return None
+    try:
+        return local.read_bytes().decode("utf-8-sig" if kind in ("vtt", "dvtt") else "utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _strip_ads_locked(path: Path, path_str: str, dry_run: bool = False) -> dict:
+    """Strip ad/credit text from the text subtitle tracks of one already-processed MKV, under
+    its lock. Idle Jellyfin only (checked before the work and again right before the swap, fail
+    closed). Nothing is written unless a track changes; then one mkvmerge pass replaces just those
+    tracks, the output is verified, and the swap is the same atomic one the other passes use,
+    with neither the tag nor the normalize step. The state entry takes the new size/mtime, written
+    just before the rename (an untagged file is known as processed by that entry alone, so a failed
+    write keeps the original), so the watcher and the daily scan skip the file."""
+    def result(status: str, detail: str) -> dict:
+        return {"path": path_str, "status": status, "detail": detail}
+
+    if not path.is_file():
+        return result("SKIP", "file gone after lock")
+    if path.suffix.lower() != ".mkv":
+        return result("SKIP", "not an mkv")
+    if _playback_busy():
+        return result("SKIP", "playback active or Jellyfin status unknown; try again later")
+    video_identity = file_identity(path)
+    info = probe(path)
+    if not info:
+        return result("FAIL", "probe failed")
+    if not _consolidated(info, file_key(path), load_state(STATE_FILE).get(str(path.resolve()))):
+        return result("SKIP", "not consolidated yet; the normal pass cleans it")
+    ident = identify(path)
+    if ident is None:
+        return result("FAIL", "mkvmerge could not identify the file")
+    tracks, mkv_tracks = _present_tracks(info), ident.get("tracks") or []
+    if any(t.get("type") not in _FFPROBE_KINDS.values() for t in mkv_tracks):
+        return result("SKIP", "unsupported track types; left alone")
+    if [_FFPROBE_KINDS.get(s.get("codec_type", "")) for s in tracks] != [t["type"] for t in mkv_tracks]:
+        return result("FAIL", "ffprobe and mkvmerge disagree on the tracks; left alone")
+    # ffprobe's stream index goes to ffmpeg, mkvmerge's track ID to mkvmerge: paired by position.
+    pairs = [(s, t) for s, t in zip(tracks, mkv_tracks) if s["codec_type"] == "subtitle"]
+    text_subs = [(s, t["id"], kind) for s, t in pairs if (kind := _text_kind(s, t))]
+    if not text_subs:
+        return result("SKIP", "clean: no text subtitle track")
+
+    workdir = Path(tempfile.mkdtemp(prefix=f"stripads_{os.getpid()}_"))
+    out = path.with_suffix(path.suffix + f".consol.{os.getpid()}.tmp.mkv")
+    key = str(path.resolve())
+    wrote: dict = {}        # the state entry the swap hook put there, and the one it replaced
+    try:
+        cleaned: dict[int, Path] = {}
+        new_codec: dict[int, str] = {}      # the codec ID of each replaced track
+        for stream, track_id, kind in text_subs:
+            text = _track_text(path, stream, track_id, kind, workdir)
+            if text is None:
+                return result("FAIL", f"could not read subtitle track {track_id}")
+            new_text, removed = _TEXT_KIND_FILTER[kind](text)
+            if removed:
+                cleaned[track_id] = _workfile(workdir, f"clean{track_id}", _TEXT_KIND_EXT[kind])
+                cleaned[track_id].write_bytes(new_text.encode("utf-8"))
+                new_codec[track_id] = _TEXT_KIND_CODEC[kind]
+                _log_ads_stripped(f"track {track_id} of {path}", removed)
+        if not cleaned:
+            log(f"strip-ads clean: {path}")
+            return result("SKIP", f"clean: no ad text in {len(text_subs)} text subtitle track(s)")
+        which = ", ".join(str(i) for i in sorted(cleaned))
+        if dry_run:
+            return result("SKIP", f"dry-run: would strip ad text from track(s) {which}")
+
+        # mkvmerge does not carry the tags of a track over to the file that replaces it.
+        src_tags = read_track_tags(path)
+        shared = shared_tag_track_uids(path)
+        if src_tags is None or shared is None:
+            return result("FAIL", "mkvextract could not read the track tags")
+        uids = {t["id"]: _track_uid(t) for t in mkv_tracks}
+        # A tag that also targets a chapter, edition or attachment would reach the new track
+        # without that target, and the output verification does not compare targets.
+        if any(uids[track_id] in shared for track_id in cleaned):
+            log(f"strip-ads: track tags with chapter/edition/attachment targets, left alone: {path}")
+            return result("SKIP", "track tags with chapter/edition/attachment targets; left alone")
+        tag_files: dict[int, Path] = {}
+        for track_id in cleaned:
+            if src_tags.get(uids[track_id]):
+                tag_files[track_id] = _workfile(workdir, f"tags{track_id}", ".xml")
+                write_tags_file(src_tags[uids[track_id]], tag_files[track_id])
+
+        out.unlink(missing_ok=True)
+        ok, detail = replace_subtitle_tracks(path, out, plan_from_identify(ident, cleaned, tag_files))
+        if not ok:
+            return result("FAIL", f"remux: {detail}")
+        problem = _verify_ad_strip_output(out, ident, info, new_codec, src_tags)
+        if problem:
+            return result("FAIL", f"verify: {problem}")
+        # The state key is the verified output's, read before the swap: the rename keeps size and
+        # mtime, and a file an *arr import puts there afterwards must not inherit this entry.
+        size, mtime = file_key(out)
+        tagged = CONSOLIDATED_TAG in _marker_tags(info)
+
+        def swap_refusal() -> dict | None:
+            # Run by the swap helper after its duration probes, right before the rename. The state
+            # entry of the new file goes first: writing it takes the shared state lock and rewrites
+            # the JSON, time in which playback can start or an *arr import can replace the source,
+            # and a gate run before it would be stale at the rename. Then Jellyfin, then the identity
+            # re-stat (normalize-audio's order); a refusal here gets the old entry put back.
+            #
+            # An untagged file (tag write failed in an earlier pass) is known as processed by its
+            # entry alone, and once its size and mtime change without one the watcher would run the
+            # whole pass over it again. Without an entry, no swap.
+            try:
+                _put_state_entry(key, {"size": size, "mtime": mtime, "v": PIPELINE_VERSION}, wrote)
+            except Exception as exc:
+                if not tagged:
+                    log(f"strip-ads: state write failed ({type(exc).__name__}: {exc}); original kept: {path}")
+                    return result("FAIL", "state write failed, original kept")
+                log(f"WARNING: state update failed for {path} ({type(exc).__name__}: {exc}); the tag keeps "
+                    f"the file marked processed")
+            if _playback_busy():
+                log(f"strip-ads: playback active or unknown, swap skipped: {path}")
+                return result("SKIP", "playback active or Jellyfin status unknown, original kept")
+            if video_identity is None or file_identity(path) != video_identity:
+                log(f"strip-ads: {path.name} changed while its subtitles were rewritten; original kept")
+                return result("SKIP", "the video changed, original kept")
+            return None
+
+        try:
+            early_result, _tag_written, _ = _expose_tag_normalize(
+                out, path, path, path_str, tag=False, normalize=False, before_swap=swap_refusal)
+        except BaseException:
+            if file_identity(path) == video_identity:   # the rename did not happen
+                _restore_state_entry(key, wrote)
+            raise
+        if early_result is not None:
+            _restore_state_entry(key, wrote)
+            return early_result
+        log(f"strip-ads: stripped track(s) {which}: {path}")
+        return result("FIXED", f"ad text stripped from track(s) {which}")
+    finally:
+        out.unlink(missing_ok=True)
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def strip_ads_file(path_str: str, dry_run: bool = False) -> dict:
+    """`--strip-ads` for one file: `{path, status: SKIP/FIXED/FAIL, detail}`; never raises."""
+    try:
+        return _process_file_inner(path_str, dry_run=dry_run, locked=_strip_ads_locked)
+    except Exception as e:
+        return {"path": path_str, "status": "FAIL",
+                "detail": f"unhandled: {type(e).__name__}: {str(e)[:120]}"}
+
+
 def walk(root: Path):
     # Prune `.normalize-tmp`: its scratch renders were treated as media and got lock files.
     for r, dirs, files in os.walk(root):
@@ -2294,19 +2625,35 @@ def main():
     ap.add_argument("--scan", help="walk directory")
     ap.add_argument("--jobs", type=int, default=1)
     ap.add_argument("--limit", type=int, default=0, help="cap files in scan mode (0 = no cap)")
+    ap.add_argument("--strip-ads", nargs="+", metavar="FILE",
+                    help="remove ad/credit text from the subtitles of already-processed files, "
+                         "one at a time, only while Jellyfin is idle")
     ap.add_argument("--sweep-only", metavar="DIR",
                     help="sweep orphan tmp files / workdirs under DIR and exit")
     ap.add_argument("--no-sweep", action="store_true",
                     help="skip the orphan sweep that runs at the start of --scan")
     ap.add_argument("--dry-run", action="store_true",
-                    help="with --sweep-only or --scan: report what would be deleted, delete nothing")
+                    help="with --sweep-only or --scan: report what would be deleted, delete nothing; "
+                         "with --strip-ads: report what would be stripped")
     args = ap.parse_args()
+
+    if args.strip_ads and any(v is not None for v in (args.target, args.scan, args.sweep_only)):
+        ap.error("--strip-ads takes its own file list and cannot be combined with a target, "
+                 "--scan or --sweep-only")
 
     if args.sweep_only:
         log(f"sweep-only start: {args.sweep_only} (dry_run={args.dry_run})")
         res = sweep_orphans(Path(args.sweep_only), dry_run=args.dry_run)
         _log_sweep_result(res, dry=args.dry_run)
         return 0
+
+    if args.strip_ads:
+        failed = 0
+        for f in args.strip_ads:
+            r = strip_ads_file(f, dry_run=args.dry_run)
+            log(f"{r['status']}: {Path(r['path']).name} | {r.get('detail','')}")
+            failed += r["status"] == "FAIL"
+        return 1 if failed else 0
 
     if args.scan:
         if not args.no_sweep:

@@ -18,6 +18,7 @@ from media_stack.config import (
     LITERAL_NH_RE, MULTI_BLANK_RE, SIDECAR_EXTS, TEXT_CODECS, TRAIL_WS_RE,
 )
 from media_stack.lang import is_english_tag
+from media_stack.subads import strip_ad_cues
 
 
 def is_forced_track(s: dict) -> bool:
@@ -88,14 +89,20 @@ def score_text_track(s: dict, line_count: int) -> int:
     return score
 
 
-def extract_track(src: Path, idx: int, codec: str, dst: Path) -> bool:
+def extract_track(src: Path, idx: int, codec: str, dst: Path, *, keep_timestamps: bool = False) -> bool:
     """Extract TEXT_CODECS track `idx` to `dst`; True on success. ASS/SSA is written
     natively (`dst` ends in `.ass`) so the caller can gate raw bytes before `ass_to_srt`;
-    other codecs come out as SRT."""
+    other codecs come out as SRT. ffmpeg rebases the cues by the container's start time;
+    `keep_timestamps` (`-copyts`) keeps the file's own times, for a text that goes back into
+    the same file, and then a SubRip or WebVTT track is copied as it is (`dst` ends in `.srt`
+    or `.vtt`): re-encoding SubRip to SRT drops overrides such as `{\\pos(x,y)}` from every cue,
+    and WebVTT drops its cue identifiers and settings."""
     if codec not in TEXT_CODECS:
         return False
     ext_codec = "ass" if codec in ASS_CODECS else "srt"
-    cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(src),
+    if keep_timestamps and codec in ("subrip", "webvtt"):
+        ext_codec = "copy"
+    cmd = ["ffmpeg", "-y", "-v", "error", *(["-copyts"] if keep_timestamps else []), "-i", str(src),
            "-map", f"0:{idx}", "-c:s", ext_codec, str(dst)]
     try:
         size_mb = src.stat().st_size / 1e6
@@ -227,8 +234,12 @@ def normalize_subtitle_caps(text: str) -> str:
     return "\n".join(out)
 
 
-def clean_srt_text(text: str) -> str:
-    """Strip ASS/HTML markup and literal \\h, collapse blanks, recase ALL-CAPS."""
+def clean_srt_text(text: str, on_removed: Callable[[list[str]], None] | None = None) -> str:
+    """Strip ASS/HTML markup and literal \\h, collapse blanks, remove third-party ad and credit cues
+    (`subads.strip_ad_cues`), and last recase ALL-CAPS. The ads go before the recasing: one of
+    their rules (a name list beside a credit) reads capitalisation, which the recasing destroys
+    ("JANE ROE" becomes "Jane roe"). `on_removed` gets the removed texts when there are any, so
+    the caller can log them."""
     text = text.lstrip("﻿")  # BOM
     text = ASS_OVERRIDE_RE.sub("", text)
     text = LITERAL_NH_RE.sub(" ", text)
@@ -236,10 +247,12 @@ def clean_srt_text(text: str) -> str:
     text = HTML_OTHER_RE.sub("", text)
     text = TRAIL_WS_RE.sub("", text)
     text = MULTI_BLANK_RE.sub("\n\n", text)
-    text = normalize_subtitle_caps(text)
     if not text.endswith("\n"):
         text += "\n"
-    return text
+    text, removed = strip_ad_cues(text)
+    if removed and on_removed is not None:
+        on_removed(removed)
+    return normalize_subtitle_caps(text)
 
 
 _HI_SPAN_RE = re.compile(r"\[[^\[\]]{0,200}\]|\([^()]{0,200}\)")

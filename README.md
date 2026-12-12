@@ -5,7 +5,7 @@ Self-hosted Linux DVR + media normalization pipeline. Designed for a small home-
 ## What's inside
 
 - **Docker stack** (`docker-compose.yml`): Gluetun (ProtonVPN/WireGuard) + qBittorrent + Radarr + Sonarr + Bazarr + Prowlarr + Jellyfin + Jellyseerr + Tdarr + Watchtower + Unpackerr + flaresolverr.
-- **Media pipeline**: `consolidate-subs.py` (subs + audio + container repair) + `normalize-audio.py` (EBU R128 -23 LUFS loudness), driven by `consolidate-watch.service` (inotify) and cron sweeps. An anime episode keeps its Japanese audio with a full English subtitle AND the English dub with a matching "English (dub)" subtitle (a `<name>.en.dub.srt` sidecar, a CC track, or `sub-fallback.py --dub`'s generated transcript).
+- **Media pipeline**: `consolidate-subs.py` (subs + audio + container repair) + `normalize-audio.py` (EBU R128 -23 LUFS loudness), driven by `consolidate-watch.service` (inotify) and cron sweeps. An anime episode keeps its Japanese audio with a full English subtitle AND the English dub with a matching "English (dub)" subtitle (a `<name>.en.dub.srt` sidecar, a CC track, or `sub-fallback.py --dub`'s generated transcript). Every subtitle the pipeline writes is also stripped of third-party ad and credit cues (subtitle-site promos, ripper and sync credits, authors' e-mails, caption-agency credits); `consolidate-subs.py --strip-ads FILE...` does the same for files processed earlier.
 - **Operational scripts**: `nuke_stalled.py` (qBit/Arr stall reaper), `consolidate-status.sh` (pipeline snapshot), `jellyfin-mint-api-key.py` (safety-verified Jellyfin admin API key minting).
 
 Agent-targeted documentation, including the pipeline's rules and invariants, is in `AGENTS.md`.
@@ -70,6 +70,7 @@ docker compose logs -f --tail 100 [svc]    # tail
 docker compose restart [svc]               # bounce
 bash consolidate-status.sh                 # pipeline snapshot
 uv run ./nuke_stalled.py                   # one-shot stall reap
+uv run ./consolidate-subs.py --strip-ads FILE...   # strip ad/credit text from processed files (idle Jellyfin only)
 ```
 
 Run any Python script by hand with `uv run ./script.py`; nothing needs activating. (`uv run` also puts `.venv/bin` first on `PATH`, which the scripts need to find `ffsubsync` and `subliminal` by name; a bare `.venv/bin/python script.py` does not.) To move to newer dependency versions: `uv lock --upgrade && uv sync`, run the tests, commit `uv.lock`.

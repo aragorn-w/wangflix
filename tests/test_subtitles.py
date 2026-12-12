@@ -145,6 +145,47 @@ def test_clean_strips_markup(cue_text, absent, present):
     assert present in out
 
 
+def _cues(*texts):
+    return "".join(f"{i}\n00:00:{i:02d},000 --> 00:00:{i:02d},500\n{t}\n\n" for i, t in enumerate(texts, 1))
+
+
+def test_clean_removes_ad_cues_and_reports_them():
+    seen = []
+    body = [f"Line number {i}." for i in range(8)]
+    out = clean_srt_text(_cues("SYNC & CORRECTIONS BY NICKONE", *body, "Captioned by Jo"), on_removed=seen.append)
+
+    assert [c.content for c in srt.parse(out)] == body
+    assert [c.index for c in srt.parse(out)] == list(range(1, 9))
+    [removed] = seen
+    assert len(removed) == 2 and "[credit:" in removed[0]    # the ALL-CAPS credit matches as it is
+
+
+def test_ad_cues_are_judged_before_the_recasing_so_an_all_caps_credit_run_goes_with_its_label():
+    """A name list that shares the timing of a dropped "Subtitle Timing" cue is dropped only while its
+    names are still capitalised: the recasing turns "JANE ROE" into "Jane roe"."""
+    credit = ("2\n00:00:05,000 --> 00:00:06,000\nTranslation\nSubtitle Timing\nSubtitle Editing\n\n"
+              "3\n00:00:05,000 --> 00:00:06,000\nJANE ROE\nJOHN DOE\nALEX POE\n\n")
+    raw = ("1\n00:00:00,000 --> 00:00:01,000\nHELLO THERE MY FRIEND.\n\n" + credit
+           + "4\n00:00:10,000 --> 00:00:11,000\nBye.\n\n")
+    out = clean_srt_text(raw)
+
+    assert [c.content for c in srt.parse(out)] == ["Hello there my friend.", "Bye."]   # the dialogue is still recased
+    assert [c.index for c in srt.parse(out)] == [1, 2]
+
+
+def test_clean_without_ads_never_calls_the_reporter_and_works_without_one():
+    seen = []
+    text = _cues(*[f"Line number {i}." for i in range(8)])
+    assert clean_srt_text(text, on_removed=seen.append) == text
+    assert seen == []
+    assert clean_srt_text(_cues("Hello.", "Subtitles by Jo", "Bye.")).count("-->") == 2
+
+
+def test_clean_keeps_dialogue_that_mentions_a_url_or_a_credit_phrase():
+    text = _cues("Visit www.example.com.", "He got ripped by a bear.", "Created by God.")
+    assert clean_srt_text(text) == text
+
+
 def test_clean_strips_bom():
     text = "﻿1\n00:00:01,000 --> 00:00:02,000\nHi\n"
     out = clean_srt_text(text)
@@ -346,6 +387,39 @@ def test_extract_track_writes_ass_and_ssa_natively_and_everything_else_as_srt(tm
     for codec in ("subrip", "webvtt", "mov_text"):
         assert _argv(codec)[0] == "srt"
     assert st.extract_track(src, 3, "hdmv_pgs_subtitle", tmp_path / "img") is False   # image: not here
+
+
+def _extract_argv(tmp_path, codec, keep):
+    src = tmp_path / "Movie.mkv"
+    src.write_bytes(b"x")
+    dst = tmp_path / ("out.ass" if codec in ("ass", "ssa") else "out.vtt" if codec == "webvtt" else "out.srt")   # as the callers name it
+    dst.write_text("x")
+    with patch.object(st.subprocess, "run", return_value=MagicMock(returncode=0)) as run:
+        assert st.extract_track(src, 3, codec, dst, keep_timestamps=keep) is True
+    return run.call_args.args[0], src, dst
+
+
+def test_extract_track_rebases_the_cues_unless_asked_to_keep_the_files_own_times(tmp_path):
+    """ffmpeg subtracts the container's start time from the cues; `-copyts` keeps them, which a text
+    that goes back into the same file needs. The default argv is unchanged."""
+    default, src, dst = _extract_argv(tmp_path, "subrip", False)
+    kept, _, _ = _extract_argv(tmp_path, "subrip", True)
+
+    assert default == ["ffmpeg", "-y", "-v", "error", "-i", str(src), "-map", "0:3", "-c:s", "srt", str(dst)]
+    assert kept[:5] == ["ffmpeg", "-y", "-v", "error", "-copyts"] and kept[5:7] == ["-i", str(src)]
+
+
+def test_a_subrip_or_webvtt_track_that_goes_back_into_its_file_is_copied_not_re_encoded(tmp_path):
+    """Re-encoding SubRip to SRT drops `{\\pos()}` from every cue and re-encoding WebVTT drops its cue
+    identifiers and settings (checked with ffmpeg 4.4); every other codec is converted as before,
+    with or without `-copyts`."""
+    def codec_arg(codec, keep):
+        argv = _extract_argv(tmp_path, codec, keep)[0]
+        return argv[argv.index("-c:s") + 1]
+
+    assert codec_arg("subrip", True) == "copy" and codec_arg("subrip", False) == "srt"
+    assert codec_arg("webvtt", True) == "copy" and codec_arg("webvtt", False) == "srt"
+    assert [codec_arg(c, True) for c in ("ass", "ssa", "mov_text")] == ["ass", "ass", "srt"]
 
 
 # --- run_ffsubsync: the failure reason reaches `log`, the return value is unchanged ---
