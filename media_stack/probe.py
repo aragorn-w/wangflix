@@ -122,6 +122,72 @@ def stream_duration(stream: dict) -> float | None:
     return parse_duration(stream.get("duration"))
 
 
+_TAIL_READ_S = 120.0        # how much of the end of a file `stream_end_times` reads first
+_TAIL_TIMEOUT_S = 60        # a seek plus a short read
+_WHOLE_TIMEOUT_S = 600      # a read of every packet of one stream
+
+
+def _finite(value: object) -> float | None:
+    """A finite float from an ffprobe field (zero and negatives allowed: a pts), else None."""
+    if isinstance(value, bool):
+        return None
+    try:
+        f = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _stream_end(path: Path, index: int, start: float) -> float | None:
+    """End of stream `index`: the largest `pts_time + duration_time` over the packets from `start`
+    seconds on (`start` 0: the whole stream); None when ffprobe fails or there is no packet."""
+    cmd = ["ffprobe", "-v", "error", "-select_streams", str(index)]
+    if start > 0:
+        cmd += ["-read_intervals", f"{start:.3f}%"]
+    cmd += ["-show_entries", "packet=pts_time,duration_time", "-of", "json", str(path)]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                           timeout=_TAIL_TIMEOUT_S if start > 0 else _WHOLE_TIMEOUT_S)
+        if r.returncode != 0:
+            return None
+        packets = json.loads(r.stdout).get("packets") or []
+    except Exception:
+        return None
+    end = None
+    for pkt in packets:
+        pts = _finite(pkt.get("pts_time")) if isinstance(pkt, dict) else None
+        if pts is None:
+            continue
+        end = max(end if end is not None else pts, pts + (_finite(pkt.get("duration_time")) or 0.0))
+    return end
+
+
+def stream_end_times(
+    path: Path, indices: Collection[int], approx_end: float | None = None,
+) -> dict[int, float] | None:
+    """Where each ffprobe stream in `indices` really ends: the largest `pts_time + duration_time`
+    over its packets, so a stream that starts late is not misread as short and a trailing
+    subtitle cue that stretches the container is not mistaken for video. Only the last 120 s
+    before `approx_end` (default: the container duration from `probe()`) are read; a stream with
+    no packet in that window is read whole. None when ffprobe fails or times out, or a stream has
+    no packet at all (an empty `indices` gives {}). Not the Matroska DURATION tags: those are a
+    length that can be stale."""
+    if not indices:
+        return {}
+    if approx_end is None:
+        approx_end = parse_duration(((probe(path) or {}).get("format") or {}).get("duration"))
+    start = max(0.0, approx_end - _TAIL_READ_S) if approx_end is not None else 0.0
+    ends: dict[int, float] = {}
+    for index in indices:
+        end = _stream_end(path, index, start)
+        if end is None and start > 0:
+            end = _stream_end(path, index, 0.0)
+        if end is None or end <= 0:
+            return None
+        ends[index] = end
+    return ends
+
+
 def _audio_durations(info: dict) -> list[tuple[object, float | None]]:
     """(stream index, `stream_duration`) of every audio stream in a `probe()` result."""
     streams = info.get("streams")
@@ -133,6 +199,7 @@ def _audio_durations(info: dict) -> list[tuple[object, float | None]]:
 
 def duration_shortfall(
     src_info: dict | None, out_info: dict | None, log: Callable[[str], None],
+    *, source_duration: float | None = None,
 ) -> str | None:
     """Why `out_info` may not replace `src_info` (both `probe()` results), else None: either
     file unprobeable, or the output's container duration shorter than the source's by more than
@@ -140,12 +207,19 @@ def duration_shortfall(
     with an unknown or zero duration skips the check (logged); an output with none fails it.
     Then an audio check: an output audio track that ends early relative to the output's own
     runtime fails unless some source audio track was already that short, within the slack (stream mapping is not
-    positional, so tracks are not paired); unknown stream durations are ignored."""
+    positional, so tracks are not paired); unknown stream durations are ignored.
+
+    `source_duration` replaces the source's container duration everywhere above, the slack
+    included: a caller that rewrites only subtitle tracks passes where the source's video and
+    audio really end (`stream_end_times`), because a cue after the last frame stretches the
+    container, and removing that cue is correct, not a shortfall. A value that is not a finite
+    number above zero is ignored."""
     if src_info is None:
         return "source could not be probed"
     if out_info is None:
         return "output could not be probed"
-    src = parse_duration((src_info.get("format") or {}).get("duration"))
+    src = (parse_duration(source_duration)
+           or parse_duration((src_info.get("format") or {}).get("duration")))
     if src is None:
         log("duration check SKIPPED: source duration unknown")
         return None

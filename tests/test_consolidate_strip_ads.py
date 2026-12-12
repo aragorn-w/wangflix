@@ -3,8 +3,9 @@
 Through the real `strip_ads_file` (guards, per-file lock, `_strip_ads_locked`, track pairing, plan,
 output verification, the swap helper and the state file). Real: the ad filter, the mkvmerge plan,
 verification, duration guard, identity check, state merge. Faked: ffprobe and `mkvmerge -J`
-(both derived from one list of streams), track extraction, mkvmerge, Jellyfin's playback status,
-the tag writers and the normalize child (neither may run).
+(both derived from one list of streams), the packet-level stream ends (`stream_end_times`),
+track extraction, mkvmerge, Jellyfin's playback status, the tag writers and the normalize child
+(neither may run).
 """
 
 import os
@@ -91,13 +92,21 @@ def _ident(streams, props=None):
             "global_tags": [{"num_entries": 3}]}
 
 
-def _format(duration="1400.0", tagged=True, normalized=True):
+def _format(duration="1400.0", tagged=True, normalized=True, start_time=None):
     tags = {}
     if tagged:
         tags["CONSOLIDATED_SUBS"] = f"v{cs.PIPELINE_VERSION}"
     if normalized:
         tags["NORMALIZED_AUDIO"] = "v1"
-    return {"duration": duration, "tags": tags}
+    fmt = {"duration": duration, "tags": tags}
+    if start_time is not None:
+        fmt["start_time"] = start_time
+    return fmt
+
+
+def _ends_at(seconds):
+    """A `stream_end_times` script: every stream asked about ends at `seconds`."""
+    return lambda indices: {i: seconds for i in indices}
 
 
 @pytest.fixture(autouse=True)
@@ -118,7 +127,7 @@ def _strip(tmp_path, *, streams=(VIDEO, AUDIO, MAIN, FORCED, PGS, ATTACHMENT), t
            props=None, ident_edit=None, info_edit=None, ident=None, mux_edit=None,
            mux_result=(True, "ok"), extract_ok=True, dry_run=False, fmt=None, out_duration="1400.0",
            name="Show S01E01.mkv", state=None, events=None, tags=None, out_tags_edit=None, tags_ok=True,
-           shared_uids=()):
+           shared_uids=(), src_ends=_ends_at(1400.0), out_ends=_ends_at(1400.0)):
     """Run `strip_ads_file` on a media file. `texts` maps a stream index to its extracted SRT
     (default: the main track dirty, every other clean). `props` adds mkvmerge properties per
     stream index. `busy` scripts `_playback_busy` (False once exhausted). `ident_edit` and
@@ -129,14 +138,17 @@ def _strip(tmp_path, *, streams=(VIDEO, AUDIO, MAIN, FORCED, PGS, ATTACHMENT), t
     to the track-targeted tags (a dict) the source has on it; `out_tags_edit` edits what `mkvextract`
     says about the output's tags (None makes the call fail); `tags_ok=False` makes it fail on the
     source; `shared_uids` are the UIDs of the source tracks with a tag that also targets a chapter,
-    edition or attachment. Returns `(result, run, media)`."""
+    edition or attachment. `src_ends` and `out_ends` script `stream_end_times` for the source and the
+    muxed output: a function of the asked-for stream indices returning `{index: end}` or None
+    (unmeasurable); `run.end_calls` lists `(is_output, indices, approx_end)`. Returns
+    `(result, run, media)`."""
     streams = list(streams)
     texts = {s["index"]: CLEAN for s in streams} | {2: DIRTY} if texts is None else texts
     media = tmp_path / name
     media.write_bytes(ORIGINAL)
     src_info = {"streams": streams, "format": fmt or _format()}
     src_ident = _ident(streams, props) if ident is None else ident or None
-    run = SimpleNamespace(extracted=[], extracted_vtt=[], plans=[], muxed={}, tag_files={}, busy_calls=0)
+    run = SimpleNamespace(extracted=[], extracted_vtt=[], plans=[], muxed={}, tag_files={}, busy_calls=0, end_calls=[])
     non_att = [t for t in streams if t["codec_type"] != "attachment"]
     src_tags = {1000 + n: [_tag(**tags[t["index"]])] for n, t in enumerate(non_att) if tags and t["index"] in tags}
     script = iter(busy)
@@ -192,6 +204,11 @@ def _strip(tmp_path, *, streams=(VIDEO, AUDIO, MAIN, FORCED, PGS, ATTACHMENT), t
                     out[_NEW_UID + t.id] = list(ET.parse(t.replacement.tags_file).getroot().findall("Tag"))
         return out_tags_edit(out) if out_tags_edit else out
 
+    def _ends(p, indices, approx_end=None):
+        is_out = Path(p).name.endswith(".tmp.mkv")
+        run.end_calls.append((is_out, list(indices), approx_end))
+        return (out_ends if is_out else src_ends)(list(indices))
+
     def _mux(src, dst, plan):
         run.plans.append(plan)
         run.muxed = {t.id: t.replacement.text_file.read_text(encoding="utf-8") for t in plan if t.replacement}
@@ -212,6 +229,7 @@ def _strip(tmp_path, *, streams=(VIDEO, AUDIO, MAIN, FORCED, PGS, ATTACHMENT), t
          patch.object(cs, "extract_webvtt", side_effect=_extract_vtt), \
          patch.object(cs, "read_track_tags", side_effect=_read_tags), \
          patch.object(cs, "shared_tag_track_uids", side_effect=lambda p: set(shared_uids) if tags_ok else None), \
+         patch.object(cs, "stream_end_times", side_effect=_ends), \
          patch.object(cs, "replace_subtitle_tracks", side_effect=_mux), \
          patch.object(cs, "_playback_busy", side_effect=_busy), \
          patch.object(cs, "set_consolidated_tag", run.tag), \
@@ -799,6 +817,143 @@ def test_a_shortened_output_is_caught_by_the_duration_guard(tmp_path):
 
     assert result["status"] == "FAIL" and result["detail"].startswith("duration verify: ")
     _assert_untouched(tmp_path, media)
+
+
+# --- the video and audio must end where they did, whatever a subtitle cue did to the container ---
+
+_REAL_ENDS = {0: 706.8, 1: 706.77}      # video, audio: the last cue (710.4 to 718.4 s) is an ad past both
+
+
+def test_an_ad_cue_past_the_end_of_the_video_is_stripped_not_flagged_as_a_shortfall(tmp_path):
+    """The real failure: the container is 718.4 s because of the cue, the remux without it 707.7 s,
+    and both streams end where they did. The duration guard compares with where the media ends."""
+    result, run, media = _strip(tmp_path, fmt=_format("718.381"), out_duration="707.7",
+                                src_ends=lambda idx: _REAL_ENDS, out_ends=lambda idx: _REAL_ENDS)
+
+    assert (result["status"], result["detail"]) == ("FIXED", "ad text stripped from track(s) 2")
+    assert media.read_bytes() == b"MUXED"
+    assert run.end_calls == [(False, [0, 1], 718.381),      # the source, before the remux, near its container end
+                             (True, [0, 1], 706.8)]         # the output, near where the source's streams end
+
+
+
+def test_a_container_that_starts_late_is_measured_from_its_start(tmp_path):
+    """Packet ends are absolute (185 s) and the container duration counts from the start time (5 s):
+    an intact 180 s remux is no shortfall."""
+    ends = {0: 185.0, 1: 185.001}
+    result, _, _ = _strip(tmp_path, fmt=_format("181.023", start_time="5.000000"), out_duration="180.024",
+                          src_ends=lambda idx: ends, out_ends=lambda idx: ends)
+    assert (result["status"], result["detail"]) == ("FIXED", "ad text stripped from track(s) 2")
+
+def test_the_duration_guard_still_catches_an_output_shorter_than_the_media_it_replaces(tmp_path):
+    result, _, media = _strip(tmp_path, fmt=_format("718.381"), out_duration="690.0",
+                              src_ends=lambda idx: _REAL_ENDS, out_ends=lambda idx: _REAL_ENDS)
+
+    assert (result["status"], result["detail"]) == (
+        "FAIL", "duration verify: output is 690.0s, source 706.8s (over 7.1s shorter)")
+    _assert_untouched(tmp_path, media)
+
+
+def test_the_duration_guard_compares_with_the_latest_ending_stream(tmp_path):
+    ends = {0: 700.0, 1: 706.77}
+    result, _, _ = _strip(tmp_path, fmt=_format("718.381"), out_duration="698.0",
+                          src_ends=lambda idx: ends, out_ends=lambda idx: ends)
+    assert (result["status"], result["detail"]) == (
+        "FAIL", "duration verify: output is 698.0s, source 706.8s (over 7.1s shorter)")
+
+
+@pytest.mark.parametrize("out_ends, detail", [
+    ({0: 700.0, 1: 706.77}, "verify: stream 0 ends at 700.000 s, source 706.800 s"),     # the video was cut short
+    ({0: 706.8, 1: 700.0}, "verify: stream 1 ends at 700.000 s, source 706.770 s"),      # the audio was
+    ({0: 706.86, 1: 706.77}, "verify: stream 0 ends at 706.860 s, source 706.800 s"),     # or runs on
+    ({0: 5.0, 1: 706.77}, "verify: stream 0 ends at 5.000 s, source 706.800 s"),
+], ids=["video-short", "audio-short", "video-long", "video-gutted"])
+def test_an_output_whose_video_or_audio_ends_elsewhere_is_never_swapped_in(tmp_path, out_ends, detail):
+    result, _, media = _strip(tmp_path, fmt=_format("718.381"), out_duration="707.7",
+                              src_ends=lambda idx: _REAL_ENDS, out_ends=lambda idx: out_ends)
+
+    assert (result["status"], result["detail"]) == ("FAIL", detail)
+    _assert_untouched(tmp_path, media)
+
+
+def test_a_stream_end_that_moves_less_than_a_packet_is_the_muxers_rounding(tmp_path):
+    ends = {0: 706.84, 1: 706.73}
+    result, _, _ = _strip(tmp_path, fmt=_format("718.381"), out_duration="707.7",
+                          src_ends=lambda idx: _REAL_ENDS, out_ends=lambda idx: ends)
+    assert result["status"] == "FIXED"
+
+
+def test_streams_are_paired_by_position_when_the_output_numbers_them_differently(tmp_path):
+    """The output's ffprobe indices need not equal the source's (here every one is shifted): the
+    first video/audio stream of the output is compared with the first of the source."""
+    def renumbered(info):
+        return {**info, "streams": [{**s, "index": s["index"] + 10} for s in info["streams"]]}
+
+    result, run, _ = _strip(tmp_path, info_edit=renumbered,
+                            src_ends=lambda idx: dict(zip(idx, (706.8, 706.77))),
+                            out_ends=lambda idx: dict(zip(idx, (706.8, 706.77))))
+
+    assert result["status"] == "FIXED"
+    assert [(is_out, idx) for is_out, idx, _ in run.end_calls] == [(False, [0, 1]), (True, [10, 11])]
+
+
+def test_a_source_whose_stream_ends_cannot_be_measured_fails_before_the_remux(tmp_path):
+    result, run, media = _strip(tmp_path, src_ends=lambda idx: None)
+
+    assert (result["status"], result["detail"]) == ("FAIL", "could not measure the stream ends")
+    assert run.plans == [] and len(run.end_calls) == 1
+    _assert_untouched(tmp_path, media)
+
+
+def test_a_source_without_video_or_audio_cannot_be_checked_and_is_not_rewritten(tmp_path):
+    result, run, media = _strip(tmp_path, streams=({**MAIN, "index": 0},), texts={0: DIRTY})
+
+    assert (result["status"], result["detail"]) == ("FAIL", "could not measure the stream ends")
+    assert run.plans == []
+    _assert_untouched(tmp_path, media)
+
+
+def test_an_output_whose_stream_ends_cannot_be_measured_is_never_swapped_in(tmp_path):
+    result, _, media = _strip(tmp_path, out_ends=lambda idx: None)
+
+    assert (result["status"], result["detail"]) == (
+        "FAIL", "verify: could not measure the stream ends of the remuxed file")
+    _assert_untouched(tmp_path, media)
+
+
+def test_an_output_with_a_different_number_of_video_and_audio_streams_is_never_swapped_in(tmp_path):
+    def drop_audio(info):
+        return {**info, "streams": [s for s in info["streams"] if s["codec_type"] != "audio"]}
+
+    result, run, media = _strip(tmp_path, info_edit=drop_audio)
+
+    assert (result["status"], result["detail"]) == ("FAIL", "verify: the number of video and audio streams changed")
+    assert [c for c in run.end_calls if c[0]] == []
+    _assert_untouched(tmp_path, media)
+
+
+def test_only_real_video_and_audio_streams_are_measured_by_their_ffprobe_index(tmp_path):
+    """Not the subtitles, the attachment or the cover art; the index is ffprobe's, not the track ID."""
+    cover = _stream(5, "video", "mjpeg", attached_pic=1)
+    streams = [{**ATTACHMENT, "index": 0}, {**VIDEO, "index": 1}, {**AUDIO, "index": 2}, {**MAIN, "index": 3},
+               {**PGS, "index": 4}, cover]
+    result, run, _ = _strip(tmp_path, streams=streams, texts={3: DIRTY},
+                            ident=_ident([s for s in streams if s["index"] != 5]))
+
+    assert result["status"] == "FIXED"
+    assert [(is_out, idx) for is_out, idx, _ in run.end_calls] == [(False, [1, 2]), (True, [1, 2])]
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"dry_run": True},
+    {"texts": {s["index"]: CLEAN for s in (VIDEO, AUDIO, MAIN, FORCED, PGS)}},
+    {"busy": (True,)},
+], ids=["dry-run", "clean", "playback"])
+def test_nothing_is_measured_when_nothing_will_be_rewritten(tmp_path, kwargs):
+    result, run, _ = _strip(tmp_path, **kwargs)
+
+    assert result["status"] == "SKIP"
+    assert run.end_calls == []
 
 
 # --- the state entry is written before the swap ---

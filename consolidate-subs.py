@@ -10,7 +10,7 @@ Exit codes: 0 ok/skip, 1 hard fail.
 files that were already processed, remuxing only the tracks that change.
 """
 from __future__ import annotations
-import argparse, hashlib, json, os, re, shutil, signal, subprocess, sys, tempfile, time
+import argparse, hashlib, json, math, os, re, shutil, signal, subprocess, sys, tempfile, time
 from typing import NamedTuple
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import nullcontext
@@ -30,7 +30,7 @@ from media_stack.config import (  # noqa: E402
 from media_stack.lang import is_english_tag  # noqa: E402
 from media_stack.probe import (  # noqa: E402
     CONSOLIDATED_TAG, NORMALIZED_TAG, already_processed, duration_shortfall, file_key,
-    parse_duration, probe, real_video_streams,
+    parse_duration, probe, real_video_streams, stream_end_times,
 )
 from media_stack.fileid import (  # noqa: E402
     Identity, file_identity, identity_from_stat, identity_matches,
@@ -299,7 +299,8 @@ def _normalize_audio_inline(path: Path, locked_path: Path | None = None) -> bool
 def _expose_tag_normalize(out: Path, path: Path, replacement: Path,
                           path_str: str, tag: bool = True,
                           normalize: bool = True,
-                          before_swap=None) -> tuple[dict | None, bool, bool | None]:
+                          before_swap=None,
+                          source_duration: float | None = None) -> tuple[dict | None, bool, bool | None]:
     """Swap the muxed `out` into `replacement`, stamp CONSOLIDATED_SUBS, optionally run
     inline normalization, all under the destination .mkv's lock (on .mp4 -> .mkv `path`'s
     lock does not cover the new file).
@@ -316,6 +317,8 @@ def _expose_tag_normalize(out: Path, path: Path, replacement: Path,
 
     `before_swap`, if given, runs after the duration check and immediately before the rename; a
     dict it returns is a refusal: `out` is removed and that dict is the early result.
+
+    `source_duration` is passed to `duration_shortfall` in place of the source's container duration.
     """
     dest_lock = (acquire_file_lock(replacement) if replacement != path
                  else nullcontext(True))
@@ -332,7 +335,7 @@ def _expose_tag_normalize(out: Path, path: Path, replacement: Path,
                      "detail": f"collision: sibling .mkv appeared for {path.name}"},
                     False, None)
         # A short remux output once replaced full episodes: compare durations before the swap.
-        problem = duration_shortfall(probe(path), probe(out), log)
+        problem = duration_shortfall(probe(path), probe(out), log, source_duration=source_duration)
         if problem:
             out.unlink(missing_ok=True)
             return ({"path": path_str, "status": "FAIL",
@@ -2360,6 +2363,17 @@ def _present_tracks(info: dict) -> list[dict]:
             if s.get("codec_type") != "attachment" and not (s.get("disposition") or {}).get("attached_pic")]
 
 
+def _av_streams(info: dict) -> list[dict]:
+    """The video and audio tracks of a `probe()` result, in file order (`_present_tracks` without
+    the subtitles): the streams whose end an ad strip must leave where it was."""
+    return [s for s in _present_tracks(info) if s.get("codec_type") in ("video", "audio")]
+
+
+# How far a video or audio stream's end may move in an ad strip, in seconds: the muxer's rounding
+# is under a packet, a stream cut short is off by far more.
+_STREAM_END_TOLERANCE_S = 0.05
+
+
 def _marker_tags(info: dict) -> dict[str, str]:
     tags = (info.get("format") or {}).get("tags") or {}
     return {k.upper(): str(v) for k, v in tags.items() if k.upper() in (CONSOLIDATED_TAG, NORMALIZED_TAG)}
@@ -2389,13 +2403,14 @@ def _track_uid(track: dict):
 
 
 def _verify_ad_strip_output(out: Path, src_ident: dict, src_info: dict, replaced: dict[int, str],
-                            src_tags: dict) -> str | None:
+                            src_tags: dict, src_ends: dict[int, float]) -> str | None:
     """Re-read `out` of an ad strip; the first mismatch with the source (`mkvmerge -J` and ffprobe
     results, `src_tags` being `read_track_tags` of the source), else None: the same tracks in the
     same order (type, codec, language, name, every flag; a `replaced` track ID now has the codec
     ID it maps to), the same tags on every track, the same attachments, chapters and global
-    tags, and the CONSOLIDATED_SUBS / NORMALIZED_AUDIO values unchanged. The duration guard runs
-    in the swap."""
+    tags, the CONSOLIDATED_SUBS / NORMALIZED_AUDIO values unchanged, and every video and audio
+    stream ending where it did (`src_ends`: the source's `stream_end_times` by ffprobe index,
+    paired with the output's streams by position). The duration guard runs in the swap."""
     ident = identify(out)
     if ident is None:
         return "mkvmerge could not read the remuxed file"
@@ -2418,6 +2433,17 @@ def _verify_ad_strip_output(out: Path, src_ident: dict, src_info: dict, replaced
         return "probe of the remuxed file failed"
     if _marker_tags(info) != _marker_tags(src_info):
         return "the CONSOLIDATED_SUBS or NORMALIZED_AUDIO tag changed"
+    src_av, out_av = _av_streams(src_info), _av_streams(info)
+    if len(src_av) != len(out_av):
+        return "the number of video and audio streams changed"
+    out_ends = stream_end_times(out, [s["index"] for s in out_av],
+                                approx_end=max(src_ends.values()))
+    if out_ends is None:
+        return "could not measure the stream ends of the remuxed file"
+    for s, o in zip(src_av, out_av):
+        end, src_end = out_ends[o["index"]], src_ends[s["index"]]
+        if abs(end - src_end) > _STREAM_END_TOLERANCE_S:
+            return f"stream {s['index']} ends at {end:.3f} s, source {src_end:.3f} s"
     return None
 
 
@@ -2462,6 +2488,17 @@ def _track_text(path: Path, stream: dict, track_id: int, kind: str, workdir: Pat
         return local.read_bytes().decode("utf-8-sig" if kind in ("vtt", "dvtt") else "utf-8")
     except (OSError, UnicodeDecodeError):
         return None
+
+
+def _start_time(info: dict) -> float:
+    """The container's start time in seconds (ffprobe `format.start_time`), 0 when unknown. Packet
+    times are absolute and a container duration counts from this start, so a stream end becomes a
+    duration by subtracting it."""
+    try:
+        start = float((info.get("format") or {}).get("start_time") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return start if math.isfinite(start) else 0.0
 
 
 def _strip_ads_locked(path: Path, path_str: str, dry_run: bool = False) -> dict:
@@ -2542,11 +2579,18 @@ def _strip_ads_locked(path: Path, path_str: str, dry_run: bool = False) -> dict:
                 tag_files[track_id] = _workfile(workdir, f"tags{track_id}", ".xml")
                 write_tags_file(src_tags[uids[track_id]], tag_files[track_id])
 
+        # Where the video and audio really end, for the output check and the duration guard: a cue
+        # after the last frame (an ad) stretches the container, and removing it is no shortfall.
+        src_ends = stream_end_times(path, [s["index"] for s in _av_streams(info)],
+                                    approx_end=parse_duration((info.get("format") or {}).get("duration")))
+        if not src_ends:
+            return result("FAIL", "could not measure the stream ends")
+
         out.unlink(missing_ok=True)
         ok, detail = replace_subtitle_tracks(path, out, plan_from_identify(ident, cleaned, tag_files))
         if not ok:
             return result("FAIL", f"remux: {detail}")
-        problem = _verify_ad_strip_output(out, ident, info, new_codec, src_tags)
+        problem = _verify_ad_strip_output(out, ident, info, new_codec, src_tags, src_ends)
         if problem:
             return result("FAIL", f"verify: {problem}")
         # The state key is the verified output's, read before the swap: the rename keeps size and
@@ -2582,7 +2626,8 @@ def _strip_ads_locked(path: Path, path_str: str, dry_run: bool = False) -> dict:
 
         try:
             early_result, _tag_written, _ = _expose_tag_normalize(
-                out, path, path, path_str, tag=False, normalize=False, before_swap=swap_refusal)
+                out, path, path, path_str, tag=False, normalize=False, before_swap=swap_refusal,
+                source_duration=max(src_ends.values()) - _start_time(info))
         except BaseException:
             if file_identity(path) == video_identity:   # the rename did not happen
                 _restore_state_entry(key, wrote)

@@ -14,6 +14,7 @@ from media_stack.probe import (
     aac_layout_unknown, already_normalized, already_processed, audio_stream_duration,
     closed_caption_video_indices, duration_shortfall, file_key, keyframe_count, parse_duration,
     primary_audio_stream, probe, probe_duration, real_video_streams, stream_duration,
+    stream_end_times,
 )
 
 
@@ -249,6 +250,56 @@ def test_duration_shortfall_fails_when_a_file_cannot_be_probed_at_all(src_info, 
     assert reason == f"{who} could not be probed"
 
 
+# --- duration_shortfall(source_duration=...): a cue past the last frame stretches the source container ---
+
+def test_duration_shortfall_takes_the_source_duration_over_a_container_stretched_by_a_late_cue():
+    """The real shape: the last subtitle cue ran past the video, the source container says 718.4 s,
+    the video ends at 706.8 s and the remux without that cue is 707.7 s."""
+    src, out = _media(718.381, 706.77), _media(707.7, 706.77)
+    logged = []
+    assert duration_shortfall(src, out, logged.append, source_duration=706.8) is None
+    assert logged == []
+    reason = duration_shortfall(src, out, lambda m: None)           # without it, the false alarm
+    assert reason == "output is 707.7s, source 718.4s (over 7.2s shorter)"
+
+
+def test_duration_shortfall_still_rejects_an_output_shorter_than_the_given_source_duration():
+    reason = duration_shortfall(_media(718.381, 706.77), _media(690.0, 690.0), lambda m: None,
+                                source_duration=706.8)
+    assert reason == "output is 690.0s, source 706.8s (over 7.1s shorter)"
+
+
+def test_duration_shortfall_computes_its_slack_from_the_given_source_duration():
+    """The container says 5000 s (1% = 50 s of slack); the media is 100 s long (2 s of slack)."""
+    src = _media(5000, 100)
+    assert duration_shortfall(src, _media(98.5, 98.5), lambda m: None, source_duration=100.0) is None
+    reason = duration_shortfall(src, _media(97.5, 97.5), lambda m: None, source_duration=100.0)
+    assert reason == "output is 97.5s, source 100.0s (over 2.0s shorter)"
+
+
+def test_duration_shortfall_checks_the_audio_against_the_given_source_duration():
+    src = _media(718.381, 706.77)
+    assert duration_shortfall(src, _media(707.7, 706.77), lambda m: None, source_duration=706.8) is None
+    reason = duration_shortfall(src, _media(707.7, 600.0), lambda m: None, source_duration=706.8)
+    assert reason is not None and reason.startswith("audio stream 1 ends at 600.0s")
+
+
+def test_duration_shortfall_compares_against_the_given_duration_even_when_the_source_container_has_none():
+    logged = []
+    assert duration_shortfall(_dur("N/A"), _dur("700"), logged.append, source_duration=706.8) is None
+    assert logged == []
+    assert duration_shortfall(_dur("N/A"), _dur("100"), logged.append, source_duration=706.8) is not None
+
+
+@pytest.mark.parametrize("source_duration", [None, 0.0, -5.0, float("nan"), float("inf"), True],
+                         ids=["none", "zero", "negative", "nan", "inf", "bool"])
+def test_duration_shortfall_ignores_a_source_duration_that_is_not_a_positive_number(source_duration):
+    """Anything but a finite number above zero leaves the container's duration in charge (the
+    default is None: every other caller)."""
+    reason = duration_shortfall(_dur("1320.0"), _dur("169.0"), lambda m: None, source_duration=source_duration)
+    assert reason == "output is 169.0s, source 1320.0s (over 13.2s shorter)"
+
+
 # --- stream_duration and the audio check inside duration_shortfall: a container duration comes
 # --- from the longest stream (the video), so an audio track cut short must be caught separately ---
 
@@ -439,3 +490,133 @@ def test_keyframe_count_is_zero_for_a_stream_without_keyframes():
 def test_keyframe_count_is_none_on_any_failure(run_kwargs):
     with patch("media_stack.probe.subprocess.run", **run_kwargs):
         assert keyframe_count(Path("/v.mkv"), "v:0") is None
+
+
+# --- stream_end_times: where a stream really ends, from its packets (not the container or a DURATION tag) ---
+
+def _packets(*pairs):
+    """ffprobe's `-show_entries packet=pts_time,duration_time` JSON: (pts, duration) seconds, None
+    leaving the field out."""
+    return json.dumps({"packets": [
+        {k: f"{v:.6f}" for k, v in (("pts_time", p), ("duration_time", d)) if v is not None}
+        for p, d in pairs]})
+
+
+def _stream_of(argv):
+    return int(argv[argv.index("-select_streams") + 1])
+
+
+def _ffprobe_packets(by_stream, calls=None):
+    """A `subprocess.run` stub answering by the stream in argv: `by_stream[index]` is the JSON text, or a
+    function of whether `-read_intervals` was passed (the tail window or the whole read)."""
+    def run(argv, **kwargs):
+        if calls is not None:
+            calls.append((argv, kwargs))
+        out = by_stream[_stream_of(argv)]
+        if callable(out):
+            out = out("-read_intervals" in argv)
+        return MagicMock(returncode=0, stdout=out, stderr="")
+    return run
+
+
+def test_stream_end_times_reads_only_the_tail_of_each_stream_and_takes_the_largest_packet_end():
+    calls = []
+    packets = {0: _packets((700.0, 0.0417), (706.7, 0.0417), (706.72, None), (706.6, 0.0417)),   # B-frames: not in order
+               1: _packets((705.0, 0.021), (706.752, 0.021))}
+    with patch("media_stack.probe.subprocess.run", side_effect=_ffprobe_packets(packets, calls)):
+        ends = stream_end_times(Path("/v.mkv"), [0, 1], approx_end=718.381)
+
+    assert ends == pytest.approx({0: 706.7417, 1: 706.773})
+    assert [c[0] for c in calls] == [
+        ["ffprobe", "-v", "error", "-select_streams", str(i), "-read_intervals", "598.381%",
+         "-show_entries", "packet=pts_time,duration_time", "-of", "json", "/v.mkv"] for i in (0, 1)]
+    assert all(c[1]["stdin"] == subprocess.DEVNULL and c[1]["timeout"] == 60 for c in calls)
+
+
+def test_stream_end_times_is_pts_based_so_a_stream_that_starts_late_ends_where_its_packets_end():
+    """A stream that begins at 10 s and holds 15 s of audio ends at 25 s; a length would say 15."""
+    packets = {1: _packets((10.0, 0.021), (24.98, 0.021))}
+    with patch("media_stack.probe.subprocess.run", side_effect=_ffprobe_packets(packets)):
+        assert stream_end_times(Path("/v.mkv"), [1], approx_end=25.0) == pytest.approx({1: 25.001})
+
+
+def test_stream_end_times_skips_packets_without_a_usable_pts_and_counts_a_missing_duration_as_zero():
+    raw = json.dumps({"packets": [{"duration_time": "9.0"}, {"pts_time": "N/A", "duration_time": "9.0"},
+                                  {"pts_time": "12.5", "duration_time": "N/A"}, {"pts_time": "12.0"}, "junk"]})
+    with patch("media_stack.probe.subprocess.run", side_effect=_ffprobe_packets({0: raw})):
+        assert stream_end_times(Path("/v.mkv"), [0], approx_end=20.0) == {0: 12.5}
+
+
+def test_stream_end_times_reads_the_stream_whole_when_the_tail_window_holds_no_packet():
+    """The container is much longer than the stream (a cue far past the last frame): the window starts
+    after the stream's end, so that stream, and only that one, is read again from the start."""
+    calls = []
+    packets = {0: lambda windowed: _packets() if windowed else _packets((0.0, 0.04), (299.99, 0.04)),
+               1: _packets((299.9, 0.02))}
+    with patch("media_stack.probe.subprocess.run", side_effect=_ffprobe_packets(packets, calls)):
+        ends = stream_end_times(Path("/v.mkv"), [0, 1], approx_end=900.0)
+
+    assert ends == pytest.approx({0: 300.03, 1: 299.92})
+    assert [(_stream_of(c[0]), "-read_intervals" in c[0], c[1]["timeout"]) for c in calls] == [
+        (0, True, 60), (0, False, 600), (1, True, 60)]
+    assert calls[0][0][calls[0][0].index("-read_intervals") + 1] == "780.000%"
+
+
+def test_stream_end_times_uses_the_container_duration_from_probe_when_no_approximate_end_is_given():
+    calls = []
+    with patch("media_stack.probe.probe", return_value={"format": {"duration": "718.381"}}) as pr, \
+            patch("media_stack.probe.subprocess.run", side_effect=_ffprobe_packets({0: _packets((706.0, 0.5))}, calls)):
+        assert stream_end_times(Path("/v.mkv"), [0]) == {0: 706.5}
+    pr.assert_called_once_with(Path("/v.mkv"))
+    assert calls[0][0][calls[0][0].index("-read_intervals") + 1] == "598.381%"
+
+
+@pytest.mark.parametrize("approx_end, probed", [
+    pytest.param(None, None, id="no-duration-and-probe-failed"),
+    pytest.param(None, {"format": {"duration": "N/A"}}, id="unknown-duration"),
+    pytest.param(60.0, None, id="short-file"),          # its start would be negative: the window is the whole file
+])
+def test_stream_end_times_reads_the_whole_stream_once_when_there_is_no_tail_to_pick(approx_end, probed):
+    calls = []
+    with patch("media_stack.probe.probe", return_value=probed), \
+            patch("media_stack.probe.subprocess.run", side_effect=_ffprobe_packets({0: _packets((50.0, 0.5))}, calls)):
+        assert stream_end_times(Path("/v.mkv"), [0], approx_end=approx_end) == {0: 50.5}
+    assert [("-read_intervals" in c[0], c[1]["timeout"]) for c in calls] == [(False, 600)]
+
+
+def test_stream_end_times_is_none_for_a_stream_with_no_packet_even_in_the_whole_read():
+    calls = []
+    packets = {0: _packets((1.0, 0.1)), 1: _packets()}
+    with patch("media_stack.probe.subprocess.run", side_effect=_ffprobe_packets(packets, calls)):
+        assert stream_end_times(Path("/v.mkv"), [0, 1], approx_end=500.0) is None
+    assert [("-read_intervals" in c[0]) for c in calls if _stream_of(c[0]) == 1] == [True, False]
+
+
+@pytest.mark.parametrize("run_kwargs", [
+    pytest.param({"return_value": MagicMock(returncode=1, stdout=_packets((1.0, 0.1)), stderr="boom")},
+                 id="nonzero-exit"),
+    pytest.param({"return_value": MagicMock(returncode=0, stdout="not json", stderr="")}, id="garbage"),
+    pytest.param({"return_value": MagicMock(returncode=0, stdout="[]", stderr="")}, id="not-an-object"),
+    pytest.param({"side_effect": subprocess.TimeoutExpired("ffprobe", 60)}, id="timeout"),
+    pytest.param({"side_effect": Exception("boom")}, id="exception"),
+])
+def test_stream_end_times_is_none_when_ffprobe_fails(run_kwargs):
+    with patch("media_stack.probe.subprocess.run", **run_kwargs):
+        assert stream_end_times(Path("/v.mkv"), [0], approx_end=500.0) is None
+
+
+def test_stream_end_times_is_none_when_one_of_two_streams_fails_and_never_a_partial_answer():
+    def run(argv, **kwargs):
+        if _stream_of(argv) == 1:
+            return MagicMock(returncode=1, stdout="", stderr="boom")
+        return MagicMock(returncode=0, stdout=_packets((1.0, 0.1)), stderr="")
+
+    with patch("media_stack.probe.subprocess.run", side_effect=run):
+        assert stream_end_times(Path("/v.mkv"), [0, 1], approx_end=500.0) is None
+
+
+def test_stream_end_times_with_no_streams_asks_ffprobe_nothing():
+    with patch("media_stack.probe.subprocess.run") as run, patch("media_stack.probe.probe") as pr:
+        assert stream_end_times(Path("/v.mkv"), []) == {}
+    run.assert_not_called()
+    pr.assert_not_called()
