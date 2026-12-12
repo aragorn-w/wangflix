@@ -19,7 +19,10 @@ track; without it only the curated rules run.
 
 Line rules
   TAIL   credit appended to dialogue ("what happened Ripped By someuser"): cut only the tail,
-         keep the dialogue.
+         keep the dialogue. The all-caps form ("RIPPED BY SOMEUSER") is applied last, only to a
+         first/last EDGE cue the other rules left unchanged, on its last non-blank line and
+         only when that whole line is upper case; it removes just the matched tail text, so it
+         never changes what the other rules see.
   LABEL  curated credit phrase at the start of a line, or a named promo site / agency /
          uploader anywhere in it: drop the line and the continuation lines under it (credits
          wrap: "Captioned by" / "Soundwriters"). A named site or address inside a question, or
@@ -41,6 +44,12 @@ when the address is a named site's.
 Known residual: a spoken sentence wrapped so that a line starts with "uploaded by NAME" and
 names a promo site ("You can see it was\nuploaded by John to RARBG.") loses that line, because
 a credit line also starts that way. No such dialogue occurs in the surveyed subtitles.
+Likewise the all-caps tail rule is applied last, only to an edge cue the other rules left
+unchanged and only on its last non-blank line when that line is all upper case, so shouted
+dialogue that ends a first/last cue without punctuation ("HE GOT RIPPED BY WOLVES" becomes "HE
+GOT") loses its end, and an all-caps credit placed above dialogue in the same cue, or beside a
+credit another rule cut, is not caught, and a ripper's contact line next to such a credit is
+left in place; mid-track all-caps tails stay because they read like shouted dialogue.
 
 The patterns are deliberately narrow: each named site, agency or nick is a proper noun that
 rarely occurs in dialogue (and then in a sentence, which the `_spoken` guard keeps), and every
@@ -156,6 +165,14 @@ TAIL_RES = {
     "tail:ripped_by": (re.compile(r"[ \t]{0,3}(?:[-\u2013][ \t]{0,3})?\bRipped By\s+\w(?:[\w.-]*\w)?\s*$"), False),
     "tail:handle_email": (re.compile(r"[ \t]{0,3}@\w+[ \t]{0,3}\|[ \t]{0,3}\\?[\w.+-]+@[\w-]+(?:\.[\w-]+)+\s*$"), True),  # "@handle | \mail@x.com"
 }
+
+# All-caps "RIPPED BY NICK": not in TAIL_RES, because it is applied last (`_caps_pass`) so that it
+# never changes what another rule sees. Only on the last non-blank line of a first/last EDGE cue
+# the other rules left unchanged, and only when that whole line is upper case (`_caps_kinds`),
+# since mid-track it reads like shouted dialogue, and it skips an article or possessive ("RIPPED
+# BY THE WOLVES" stays). Case-sensitive uppercase, same nick token as "Ripped By".
+CAPS_RIPPED_RE = re.compile(r"[ \t]{0,3}(?:[-\u2013][ \t]{0,3})?\bRIPPED BY(?i:" + _ART
+                            + r")\s+\w(?:[\w.-]*\w)?\s*$")
 
 UPLOADER_TAG_RE = re.compile(r"[\w-]+(?:\.[\w-]+)*\.torrents?\W*$", re.I)  # "Some.uploader.torrents"
 TITLE_CARD_RE = re.compile(r"^\W*\*[^*]{1,40}\*\W*$")  # "*Show title*" branding beside a credit
@@ -308,11 +325,32 @@ def _line_kind(plain: str, edge: bool, zone: bool, wrapped: Callable[[], bool] =
     return "keep", [], ""
 
 
-def _classify(text: str, pos: CuePos | None) -> tuple[
+def _caps_kinds(plains: list[tuple[str, list[int]]], edge: bool
+                ) -> tuple[list[str], list[list[tuple[int, int]]], list[str]]:
+    """`_classify` for the caps-only mode: every line is kept except the all-caps ripper tail on
+    the last non-blank line of an edge cue, when that whole line is upper case. A line that names
+    a known nick or site is left alone: the normal pass kept it, so it was judged to be spoken."""
+    kinds = ["keep"] * len(plains)
+    spans: list[list[tuple[int, int]]] = [[] for _ in plains]
+    names = [""] * len(plains)
+    last = max((i for i, (p, _) in enumerate(plains) if p.strip()), default=-1)
+    plain = plains[last][0] if last >= 0 else ""
+    # strictly upper case: a titlecase letter ("\u01c5") or a lowercase one is not
+    if edge and not NAMED_RE.search(plain) and plain == plain.upper() and plain != plain.lower():
+        t = CAPS_RIPPED_RE.search(plain)
+        if t:
+            kinds[last], spans[last], names[last] = "cut", [(t.start(), t.end())], "tail:ripped_by_caps"
+    return kinds, spans, names
+
+
+def _classify(text: str, pos: CuePos | None, caps_only: bool = False) -> tuple[
         list[str], list[tuple[str, list[int]]], list[str], list[list[tuple[int, int]]], list[str]]:
     lines = re.split(r"\r?\n", text)
     edge = pos is not None and pos.at_edge
     plains = [_plain(ln) for ln in lines]
+    if caps_only:
+        cut_kinds, cut_spans, cut_names = _caps_kinds(plains, edge)
+        return lines, plains, cut_kinds, cut_spans, cut_names
     weak = [bool(WEAK_RE.match(_lead(p)) or TITLE_CARD_RE.match(p)) for p, _ in plains]
     # "zone" = may start a credit: every line above is a title card or a weak credit line
     # ("*Show title*", "Improved by NICK"). "first" rules (sync by, corrected by, ...) need it.
@@ -404,10 +442,11 @@ def _balance(lines: list[str]) -> list[str]:
     return lines
 
 
-def _clean(text: str, pos: CuePos | None) -> tuple[str | None, list[tuple[str, str]]]:
+def _clean(text: str, pos: CuePos | None, caps_only: bool = False
+           ) -> tuple[str | None, list[tuple[str, str]]]:
     """`clean_cue` plus what it removed: (rule name, markup-free removed text) per removed line
-    or cut fragment."""
-    lines, plains, kinds, spans, names = _classify(text, pos)
+    or cut fragment. `caps_only` runs just the all-caps ripper tail (see `_caps_pass`)."""
+    lines, plains, kinds, spans, names = _classify(text, pos, caps_only)
     if all(k == "keep" for k in kinds):
         return text, []
     nl = "\r\n" if "\r\n" in text else "\n"
@@ -440,9 +479,19 @@ def _clean(text: str, pos: CuePos | None) -> tuple[str | None, list[tuple[str, s
     return nl.join(_balance(out)), removed
 
 
+def _caps_pass(text: str, pos: CuePos | None) -> tuple[str | None, list[tuple[str, str]]]:
+    """The all-caps "RIPPED BY NICK" tail: applied last, to a first/last EDGE cue that no other rule
+    touched, and only on its last non-blank line. It removes the matched tail text and nothing
+    else (a cue left with no text is dropped); no rule is judged again on what is left."""
+    if pos is None or not pos.at_edge:
+        return text, []
+    return _clean(text, pos, caps_only=True)
+
+
 def clean_cue(text: str, pos: CuePos | None = None) -> str | None:
     """Remove inserted credit/promo lines or fragments from one cue's text."""
-    return _clean(text, pos)[0]
+    new = _clean(text, pos)[0]
+    return _caps_pass(text, pos)[0] if new == text else new
 
 
 # --------------------------------------------------------------- track level
@@ -522,6 +571,13 @@ def _track(cues: Iterable[tuple[float, float, str]]) -> tuple[
                 res[i] = None
                 removed[i] = [("track:credit_run", " ".join(p.strip() for p in lines))]
                 todo.append(i)
+
+    # Last, and only on a cue nothing else touched, so that no other rule (nor a neighbour) ever
+    # sees a cue the all-caps tail has edited.
+    for i, r in enumerate(res):
+        if r is not None and r == cues[i][2] and len(r) <= MAX_CUE_CHARS and CuePos(i, n).at_edge:
+            res[i], more = _caps_pass(r, CuePos(i, n))
+            removed[i].extend(more)
     return res, removed
 
 

@@ -114,6 +114,137 @@ def test_crlf_is_preserved():
     assert clean_cue("A\r\nB\r\nRipped By someuser", MID) == "A\r\nB"
 
 
+CAPS_RIPPED = [
+    ("RIPPED BY XYZ", None),
+    ("- RIPPED BY XYZ", None),
+    ("<b>RIPPED BY XYZ</b>", None),
+    ("{\\an8}RIPPED BY XYZ", None),
+    ("WHAT HAPPENED RIPPED BY XYZ", "WHAT HAPPENED"),
+    ("WHAT HAPPENED <b>RIPPED BY XYZ</b>", "WHAT HAPPENED"),
+    ("WHAT HAPPENED\nRIPPED BY XYZ", "WHAT HAPPENED"),
+    ("WHAT HAPPENED\n<i>RIPPED BY XYZ</i>", "WHAT HAPPENED"),
+    ("WHAT HAPPENED\r\nRIPPED BY XYZ", "WHAT HAPPENED"),
+]
+
+
+@pytest.mark.parametrize("pos", [EDGE_FIRST, EDGE_LAST], ids=["first", "last"])
+@pytest.mark.parametrize("src, want", CAPS_RIPPED)
+def test_an_all_caps_ripper_credit_is_cut_at_the_edge(src, want, pos):
+    assert clean_cue(src, pos) == want
+
+
+@pytest.mark.parametrize("src", [src for src, _ in CAPS_RIPPED])
+def test_an_all_caps_ripper_credit_stays_mid_track_and_without_a_position(src):
+    assert clean_cue(src, MID) == src
+    assert clean_cue(src, None) == src
+
+
+@pytest.mark.parametrize("pos", [EDGE_FIRST, EDGE_LAST, MID], ids=["first", "last", "mid"])
+@pytest.mark.parametrize("text", [
+    "HE GOT RIPPED BY A BEAR", "RIPPED BY THE WOLVES", "RIPPED BY HIS OWN", "HE GOT RIPPED BY WOLVES.",
+    "RIPPED BY WOLVES!", "Ripped by bears.", "He got ripped by wolves",
+])
+def test_all_caps_dialogue_with_an_article_or_punctuation_is_kept_even_at_the_edge(text, pos):
+    assert clean_cue(text, pos) == text
+
+
+@pytest.mark.parametrize("pos", [EDGE_FIRST, EDGE_LAST], ids=["first", "last"])
+@pytest.mark.parametrize("text", [
+    "DID HE GET RIPPED BY WOLVES\nON HIS WAY HOME?",
+    "HE GOT\nRIPPED BY WOLVES\nON HIS WAY HOME?",
+    "HE GOT\nRIPPED BY WOLVES\nON HIS WAY",
+    "- WHO GOT RIPPED BY WOLVES\n- HE DID",
+    "RIPPED BY WOLVES\nOR BY BEARS?",
+    "{\\an8}RIPPED BY XYZ\nWHAT HAPPENED",
+    "DID HE GET RIPPED BY WOLVES\n?",
+])
+def test_an_all_caps_ripper_line_that_does_not_end_the_cue_is_kept_at_the_edge(text, pos):
+    assert clean_cue(text, pos) == text
+
+
+@pytest.mark.parametrize("pos", [EDGE_FIRST, EDGE_LAST], ids=["first", "last"])
+def test_an_all_caps_ripper_line_is_not_cut_from_a_cue_another_rule_has_already_cut(pos):
+    assert clean_cue("HE GOT RIPPED BY WOLVES Ripped By someuser", pos) == "HE GOT RIPPED BY WOLVES"
+
+
+@pytest.mark.parametrize("pos", [EDGE_FIRST, EDGE_LAST], ids=["first", "last"])
+def test_the_all_caps_cut_does_not_run_the_other_rules_again_on_what_is_left(pos):
+    """A line 'Sync by ...' is a credit only when it is short; after the cut it is short, but the
+    cue was judged before the cut, as dialogue."""
+    text = "SYNC BY GPS BEFORE YOU HEAD OUT THIS MORNING"
+    assert clean_cue(f"{text} RIPPED BY XYZ", pos) == text
+
+
+@pytest.mark.parametrize("pos", [EDGE_FIRST, EDGE_LAST, MID], ids=["first", "last", "mid"])
+def test_a_known_nick_in_a_spoken_all_caps_sentence_is_kept(pos):
+    """The normal rules judged it as spoken; the caps pass does not cut a line that names a nick."""
+    assert clean_cue("I THINK HE GOT RIPPED BY ANOXMOUS", pos) == "I THINK HE GOT RIPPED BY ANOXMOUS"
+
+
+@pytest.mark.parametrize("pos", [EDGE_FIRST, EDGE_LAST, MID], ids=["first", "last", "mid"])
+@pytest.mark.parametrize("text", [
+    "RIPPED BY ANOXMOUS", "WHAT HAPPENED RIPPED BY ANOXMOUS", "BLURAY RIPPED BY ANOXMOUS\nX264",
+    "RIPPED BY ANOXMOUS\nPLEASE SEED", "BLURAY RIPPED BY EXPLOSIVESKULL\nX264",
+    "RIPPED BY EXPLOSIVESKULL\nPLEASE SEED",
+])
+def test_a_known_nick_in_an_all_caps_ripper_credit_is_dropped_whole_as_before_the_caps_rule(text, pos):
+    """The label path wins over the caps tail: the credit and the lines under it go."""
+    assert clean_cue(text, pos) is None
+
+
+ARTICLES_AND_POSSESSIVES = ["THE", "A", "AN", "MY", "HIS", "HER", "OUR", "THEIR", "THIS", "THAT", "THESE",
+                            "THOSE", "YOUR", "ITS", "SOME", "ANY", "NO"]
+
+
+@pytest.mark.parametrize("pos", [EDGE_FIRST, EDGE_LAST], ids=["first", "last"])
+@pytest.mark.parametrize("art", ARTICLES_AND_POSSESSIVES)
+def test_each_article_or_possessive_after_an_all_caps_ripped_by_is_no_nick(art, pos):
+    """One token after BY, which the nick pattern takes: only the lookahead keeps these, and each
+    word of it is exercised."""
+    assert clean_cue(f"I GOT RIPPED BY {art}", pos) == f"I GOT RIPPED BY {art}"
+    assert clean_cue(f"RIPPED BY {art}", pos) == f"RIPPED BY {art}"
+
+
+@pytest.mark.parametrize("pos", [EDGE_FIRST, EDGE_LAST], ids=["first", "last"])
+def test_the_same_all_caps_line_with_a_nick_after_by_is_cut(pos):
+    assert clean_cue("I GOT RIPPED BY XYZ", pos) == "I GOT"
+
+
+@pytest.mark.parametrize("pos", [EDGE_FIRST, EDGE_LAST], ids=["first", "last"])
+@pytest.mark.parametrize("text", [
+    "My sleeve got RIPPED BY accident", "HE SAID it got RIPPED BY WOLVES", "RIPPED BY xyz",
+])
+def test_a_line_with_lowercase_letters_is_not_all_caps_and_is_kept_at_the_edge(text, pos):
+    assert clean_cue(text, pos) == text
+
+
+@pytest.mark.parametrize("pos", [EDGE_FIRST, EDGE_LAST], ids=["first", "last"])
+def test_a_titlecase_letter_does_not_make_a_line_all_caps(pos):
+    text = "I SAW \u01c5URO GET RIPPED BY WOLVES"
+    assert clean_cue(text, pos) == text
+    assert clean_cue("I SAW \u01c4URO GET RIPPED BY WOLVES", pos) == "I SAW \u01c4URO GET"
+
+
+@pytest.mark.parametrize("pos", [EDGE_FIRST, EDGE_LAST], ids=["first", "last"])
+@pytest.mark.parametrize("rest", [
+    "ripper@example.com", "- alex@example.com", "<v Alice>alex@example.com</v>", "<i><v Alice>alex@example.com</v></i>",
+    "alex@example.com&nbsp;",
+])
+def test_only_the_all_caps_credit_is_cut_and_a_contact_line_next_to_it_is_left(rest, pos):
+    assert clean_cue(f"{rest}\nRIPPED BY XYZ", pos) == rest
+
+
+def test_shouted_dialogue_without_punctuation_loses_its_end_at_the_edge_only():
+    """The accepted cost of the edge-only all-caps rule (see the module doc)."""
+    assert clean_cue("HE GOT RIPPED BY WOLVES", EDGE_LAST) == "HE GOT"
+    assert clean_cue("HE GOT RIPPED BY WOLVES", MID) == "HE GOT RIPPED BY WOLVES"
+
+
+def test_the_title_case_ripper_credit_keeps_its_own_rule_at_the_edge():
+    assert clean_cue("Ripped By someuser", EDGE_LAST) is None
+    assert clean_cue("WHAT HAPPENED Ripped By someuser", EDGE_FIRST) == "WHAT HAPPENED"
+
+
 # --- dialogue that must survive ---
 
 @pytest.mark.parametrize("text", [
@@ -554,6 +685,72 @@ def test_a_tail_is_cut_and_only_the_cut_text_is_reported():
     assert removed == ["Ripped By someuser [tail:ripped_by]"]
 
 
+def test_an_all_caps_ripper_credit_is_reported_from_the_edge_cues_but_not_from_the_middle():
+    last = _srt(*_body(10), (10, 11, "RIPPED BY XYZ"))
+    out, removed = strip_ad_cues(last)
+    assert _texts(out) == [f"Line number {i}." for i in range(10)]
+    assert removed == ["RIPPED BY XYZ [tail:ripped_by_caps]"]
+
+    first = _srt((0, 1, "WHAT HAPPENED RIPPED BY XYZ"), *_body(12)[1:])
+    out, removed = strip_ad_cues(first)
+    assert _texts(out)[0] == "WHAT HAPPENED"
+    assert removed == ["RIPPED BY XYZ [tail:ripped_by_caps]"]
+
+    mid = _srt(*_body(5), (5, 6, "RIPPED BY XYZ"), (6, 7, "WHAT HAPPENED RIPPED BY XYZ"), *_body(13)[7:])
+    assert strip_ad_cues(mid) == (mid, [])
+
+
+@pytest.mark.parametrize("order", ["credit first", "credit last"])
+def test_a_cue_dropped_by_the_all_caps_ripper_tail_does_not_seed_a_name_list_run(order):
+    pair = [(10, 11, "RIPPED BY XYZ"), (10, 11, "GET OUT, NOW")]
+    text = _srt(*_body(10), *(pair if order == "credit first" else pair[::-1]))
+    out, removed = strip_ad_cues(text)
+
+    assert _texts(out) == [f"Line number {i}." for i in range(10)] + ["GET OUT, NOW"]
+    assert removed == ["RIPPED BY XYZ [tail:ripped_by_caps]"]
+
+
+@pytest.mark.parametrize("order", ["credit first", "credit last"])
+def test_a_contact_beside_an_all_caps_credit_is_left_and_a_same_timed_cue_is_kept(order):
+    """The caps cut is applied last and removes only the credit: the contact line stays, as it did
+    before the rule, and the cue next to it is never judged as a credit run."""
+    pair = [(0, 1, "ripper@example.com\nRIPPED BY XYZ"), (0, 1, "GET OUT, NOW")]
+    out, removed = strip_ad_cues(_srt(*(pair if order == "credit first" else pair[::-1]), *_body(12)[2:]))
+
+    kept = ["ripper@example.com", "GET OUT, NOW"]
+    assert _texts(out) == (kept if order == "credit first" else kept[::-1]) + [
+        f"Line number {i}." for i in range(2, 12)]
+    assert removed == ["RIPPED BY XYZ [tail:ripped_by_caps]"]
+
+
+def test_at_track_level_the_all_caps_pass_skips_a_cut_cue_and_does_not_rejudge_the_rest():
+    cut = _srt(*_body(10), (10, 11, "HE GOT RIPPED BY WOLVES Ripped By someuser"))
+    out, removed = strip_ad_cues(cut)
+    assert _texts(out)[-1] == "HE GOT RIPPED BY WOLVES"
+    assert removed == ["Ripped By someuser [tail:ripped_by]"]
+
+    text = "SYNC BY GPS BEFORE YOU HEAD OUT THIS MORNING"
+    out, removed = strip_ad_cues(_srt(*_body(10), (10, 11, f"{text} RIPPED BY XYZ")))
+    assert _texts(out)[-1] == text
+    assert removed == ["RIPPED BY XYZ [tail:ripped_by_caps]"]
+
+
+def test_an_all_caps_credit_cue_still_joins_the_credit_run_of_a_same_timed_credit():
+    """The credit run sees the cue as it was written: it is dropped as a run member, exactly as
+    without the all-caps rule, and JANE ROE goes with it."""
+    out, removed = strip_ad_cues(_srt((0, 1, "Subtitles by"), (0, 1, "JANE ROE\nRIPPED BY XYZ"), *_body(12)[2:]))
+
+    assert _texts(out) == [f"Line number {i}." for i in range(2, 12)]
+    assert removed == ["Subtitles by [credit:subtitles_by]", "JANE ROE RIPPED BY XYZ [track:credit_run]"]
+
+
+def test_the_title_case_ripper_credit_at_the_edge_keeps_its_own_label():
+    text = _srt(*_body(10), (10, 11, "What happened Ripped By someuser"))
+    out, removed = strip_ad_cues(text)
+    assert _texts(out)[-1] == "What happened"
+    assert removed == ["Ripped By someuser [tail:ripped_by]"]
+
+
 def test_timing_text_and_every_other_cue_survive_the_recompose():
     text = _srt((0, 1, "Subtitles by Jo"), (3, 5, "<i>Keep me.</i>"), (7, 9, "- Two\n- lines"), *_body(14)[10:])
     out, _ = strip_ad_cues(text)
@@ -662,6 +859,23 @@ def test_a_credit_tail_is_cut_from_an_event_and_its_break_is_written_back_as_N()
     assert removed == ["Ripped By someuser [tail:ripped_by]"]
 
 
+def test_an_all_caps_credit_is_cut_from_an_event_and_a_contact_beside_it_is_left():
+    text = _ass((1, 2, "WHAT HAPPENED\\NRIPPED BY XYZ"), *_ass_body(8))
+    out, removed = strip_ad_events(text)
+    assert _dialogue_texts(out)[0] == "WHAT HAPPENED"
+    assert removed == ["RIPPED BY XYZ [tail:ripped_by_caps]"]
+
+    text = _ass((1, 2, "ripper@example.com\\NRIPPED BY XYZ"), (1, 2, "GET OUT, NOW"), *_ass_body(8))
+    out, removed = strip_ad_events(text)
+    assert _dialogue_texts(out) == ["ripper@example.com", "GET OUT, NOW"] + [f"Line number {i}." for i in range(8)]
+    assert removed == ["RIPPED BY XYZ [tail:ripped_by_caps]"]
+
+    text = _ass((1, 2, "Subtitles by"), (1, 2, "JANE ROE\\NRIPPED BY XYZ"), *_ass_body(8))
+    out, removed = strip_ad_events(text)
+    assert _dialogue_texts(out) == [f"Line number {i}." for i in range(8)]
+    assert removed[-1] == "JANE ROE RIPPED BY XYZ [track:credit_run]"
+
+
 def test_soft_breaks_count_as_line_breaks_and_unrelated_events_keep_theirs():
     text = _ass((1, 2, "Captioned by Jo\\nWe have to go."), (3, 4, "Soft\\nbreak stays."), *_ass_body(6))
     out, _ = strip_ad_events(text)
@@ -753,6 +967,14 @@ def test_a_credit_inside_cue_tags_is_recognised_and_a_tail_is_cut_from_the_paylo
 
     assert out == _vtt(("x", 3, 4, "align:left", "<i>Hello there.</i>\n<c.cyan>What happened</c>"), *_vtt_body(8))
     assert removed[-1] == "Ripped By someuser [tail:ripped_by]"
+
+
+def test_an_all_caps_credit_is_cut_from_a_cue_payload_and_the_rest_of_the_file_is_kept():
+    text = _vtt(("x", 1, 2, "align:left", "<i>WHAT HAPPENED</i>\n<c.cyan>RIPPED BY XYZ</c>"), *_vtt_body(8))
+    out, removed = strip_ad_vtt(text)
+
+    assert out == _vtt(("x", 1, 2, "align:left", "<i>WHAT HAPPENED</i>"), *_vtt_body(8))
+    assert removed == ["RIPPED BY XYZ [tail:ripped_by_caps]"]
 
 
 def test_a_cue_without_an_identifier_and_crlf_line_endings_are_handled():
