@@ -71,6 +71,8 @@ docker compose restart [svc]               # bounce
 bash consolidate-status.sh                 # pipeline snapshot
 uv run ./nuke_stalled.py                   # one-shot stall reap
 uv run ./consolidate-subs.py --strip-ads FILE...   # strip ad/credit text from processed files (idle Jellyfin only)
+uv run ./consolidate-subs.py --dry-run --strip-metadata FILE...   # list ad/credit text in MKV headers (title, track names); without --dry-run remove it (idle Jellyfin only); attachments, tags and chapters are only reported
+uv run ./consolidate-subs.py --dry-run --strip-metadata-recent [DIR] --days 3   # the same for every .mkv under DIR (default: MEDIA_ROOT) modified in the last 3 days
 ```
 
 Run any Python script by hand with `uv run ./script.py`; nothing needs activating. (`uv run` also puts `.venv/bin` first on `PATH`, which the scripts need to find `ffsubsync` and `subliminal` by name; a bare `.venv/bin/python script.py` does not.) To move to newer dependency versions: `uv lock --upgrade && uv sync`, run the tests, commit `uv.lock`.
@@ -86,6 +88,7 @@ The main jobs; the versioned snapshot `ops/cron.d/media-stack.crontab` is the fu
 | every 2 minutes | `ops/remount-media-disks.sh`: remounts a media disk that dropped off the bus (fstab-driven; Telegram only if it stays down 10 minutes) |
 | `20 *` / `52 *` | `sub-fallback.py` (ASR fallback for files with no English subtitle) / `sub-fallback.py --dub` (transcribes the English dub of dual-audio files) |
 | `05:00` daily | `consolidate-subs.py --scan`: full library sweep |
+| `07:00` daily | `consolidate-subs.py --strip-metadata-recent --days 3`: strips release-group and site text from the headers of new `.mkv` imports under `MEDIA_ROOT` (container title and track names; attachments, tags and chapters are never edited), behind the playback gate |
 | `01:10` daily | `warm-subtitle-cache.py`: pre-extracts embedded subtitles into Jellyfin's cache, behind the playback gate |
 | `04:30` daily | `bazarr-profile-audit.py`: fixes silent `profileId=None` items |
 | `04:00` daily | `nightly-upgrade.sh`: host package updates |

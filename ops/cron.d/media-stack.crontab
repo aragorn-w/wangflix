@@ -30,6 +30,22 @@ PATH=$HOME/media-stack/.venv/bin:/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin
 # Nightly subtitle consolidation sweep: idempotent backstop for consolidate-watch.service.
 0 5 * * * python3 $HOME/media-stack/consolidate-subs.py --scan $HOME/media-stack/data/media --jobs 2 >> $HOME/media-stack/var/log/consolidate-subs.log 2>&1
 
+# Nightly metadata clean-up of NEW imports, 07:00 (after the 05:00 sweep above has had two hours).
+# Release groups and indexers write their names into the container title and track names of the
+# .mkv files they release.  `--strip-metadata-recent` runs the per-file
+# `--strip-metadata` path (per-file lock on the real path, fail-closed Jellyfin playback gate, an
+# in-place header edit bound to the file it checked, verified by a fresh read that also proves the tags
+# and chapters are byte for byte the same, every attachment has the same content, and the media was not
+# touched: the same size and tail hash) over every .mkv, symlinks excepted, modified in the last 3 days.
+# Attachments, hidden tags and chapter names with such text are only reported in the log
+# (`meta-strip: WARN`), never edited.
+# No directory is given on purpose: it defaults to MEDIA_ROOT from .env, as every other script reads
+# it, so the job follows the configured library and not a path baked in here.  The edit puts the
+# modification time back, so a cleaned file ages out of the window and a new import is in it.  A
+# hard-linked file (a seeding torrent's payload) is left alone.  Header edits only, so idle priority
+# is plenty.  Same log as the sweep.
+0 7 * * * nice -n19 ionice -c3 python3 $HOME/media-stack/consolidate-subs.py --strip-metadata-recent --days 3 >> $HOME/media-stack/var/log/consolidate-subs.log 2>&1
+
 # Daily Bazarr profile audit: fixes profileId=None items added without a default profile.
 30 4 * * * $HOME/media-stack/bazarr-profile-audit.py >> $HOME/media-stack/var/log/bazarr-profile-audit.log 2>&1
 

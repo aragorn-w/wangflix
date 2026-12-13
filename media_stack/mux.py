@@ -23,6 +23,7 @@ ENG_TRACK_NAME = "English"
 ENG_GENERATED_TRACK_NAME = "English (generated)"
 # Subtitle that follows the English dub audio (the main track translates the Japanese).
 ENG_DUB_TRACK_NAME = "English (dub)"
+FORCED_TRACK_NAME = "Forced"
 
 
 def remux_timeout_s(size_bytes: int) -> int:
@@ -108,7 +109,7 @@ def remux(
                     str(dub_srt)]
         if forced_srt:
             cmd += ["--language", "0:eng",
-                    "--track-name", "0:Forced",
+                    "--track-name", f"0:{FORCED_TRACK_NAME}",
                     "--default-track", "0:no",
                     "--forced-track", "0:yes",
                     str(forced_srt)]

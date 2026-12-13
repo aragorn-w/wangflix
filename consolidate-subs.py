@@ -3,14 +3,20 @@
 clean it, and remux it as the only English subtitle (a real Forced track is kept; a file
 keeping both Japanese and English audio, if anime, also gets an "English (dub)" subtitle).
 
-Usage: consolidate-subs.py <file> | --scan <dir> [--jobs N] | --strip-ads FILE...
+Usage: consolidate-subs.py <file> | --scan <dir> [--jobs N] | --strip-ads FILE... |
+       --strip-metadata FILE... | --strip-metadata-recent [DIR] [--days N]
 Exit codes: 0 ok/skip, 1 hard fail.
 
 --strip-ads removes third-party ad/credit text (media_stack/subads.py) from the subtitles of
 files that were already processed, remuxing only the tracks that change.
+--strip-metadata removes it from the headers of MKV files (container title and track names;
+media_stack/metaads.py) in place with mkvpropedit, one file at a time, only while Jellyfin is idle.
+Attachments, tags and chapters are never edited, only reported. --strip-metadata-recent does the
+same for every .mkv under DIR (default: the configured media root) modified in the last N days (the
+nightly job for new imports).
 """
 from __future__ import annotations
-import argparse, hashlib, json, math, os, re, shutil, signal, subprocess, sys, tempfile, time
+import argparse, hashlib, json, math, os, re, shutil, signal, stat, subprocess, sys, tempfile, time
 from typing import NamedTuple
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import nullcontext
@@ -19,7 +25,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from media_stack.paths import (  # noqa: E402
-    MEDIA_LAN_IP, MEDIA_STACK_ROOT, VAR_DIR, VAR_LOG, VAR_QUARANTINE_SUBTITLES, VAR_STATE,
+    MEDIA_LAN_IP, MEDIA_ROOT, MEDIA_STACK_ROOT, VAR_DIR, VAR_LOG, VAR_QUARANTINE_SUBTITLES, VAR_STATE,
     ensure_var_dirs, load_env_file,
 )
 ensure_var_dirs()
@@ -58,7 +64,7 @@ from media_stack.clients.jellyfin import JellyfinClient  # noqa: E402
 from media_stack.playback import is_playing_or_unknown  # noqa: E402
 from media_stack.locking import acquire_file_lock, handle_sigterm  # noqa: E402
 from media_stack.tags import set_consolidated_tag  # noqa: E402
-from media_stack import sublang, subverify  # noqa: E402
+from media_stack import metaads, sublang, subverify  # noqa: E402
 from media_stack.subverify import (  # noqa: E402
     UPGRADE_MIN_PASSING_WINDOWS, generated_track_windows, judge_sidecar_against_windows,
 )
@@ -2651,6 +2657,177 @@ def strip_ads_file(path_str: str, dry_run: bool = False) -> dict:
                 "detail": f"unhandled: {type(e).__name__}: {str(e)[:120]}"}
 
 
+# --strip-metadata: ad/credit text in an MKV's own header (container title and track names), removed in
+# place by media_stack/metaads.py; attachments, hidden tags and chapter names with such text are only
+# reported. The pipeline's own passes do not run it: new imports are cleaned by the
+# nightly `--strip-metadata-recent`.
+
+def _log_meta_changes(res: "metaads.MetadataResult", path: Path, dry_run: bool = False) -> None:
+    """One `meta-strip:` line per change of a result."""
+    tag = "meta-strip (dry-run)" if dry_run else "meta-strip"
+    for change in res.changes:
+        log(f"{tag}: {change}: {path}")
+
+
+def _log_meta_warnings(res: "metaads.MetadataResult", path: Path) -> None:
+    """One `meta-strip: WARN` line per thing left as it is: a name kept for its role, a name with unknown words
+    and no ad signal, a name held back by a TITLE tag, a non-font attachment, a hidden tag or a chapter name
+    with ad text (attachments, tags and chapters are never edited)."""
+    for warning in res.warnings:
+        log(f"meta-strip: WARN {warning}: {path}")
+
+
+Selection = tuple[int, int, int, int, int]       # device, inode, size, modification time (ns), change time (ns)
+
+
+def _selection_identity(st: os.stat_result) -> Selection:
+    """What `--strip-metadata-recent` records about a file when it selects it: device, inode, size, modification
+    time and change time (ns). The change time cannot be set from user space, so it also shows a same-size
+    rewrite whose modification time was put back."""
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _changed_since_selected(path: Path, selected: Selection) -> bool:
+    """Is `path`, looked at with `lstat` (a link is never followed), no longer the regular file that was
+    selected: a symlink now, another file (device or inode), or the same one written to (size, modification
+    or change time)?"""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return True
+    return not stat.S_ISREG(st.st_mode) or _selection_identity(st) != selected
+
+
+def _strip_metadata_locked(path: Path, path_str: str, dry_run: bool = False,
+                           selected: Selection | None = None) -> dict:
+    """Strip ad/credit text from the header of one MKV, under its lock. Idle Jellyfin only,
+    fail closed: checked before the work and again, followed LAST by the file's 4-field identity
+    re-check, in the `before_write` hook that `strip_metadata_ads` runs after it planned and measured
+    everything and right before it opens the file (it then checks the link count and identity of the
+    open file and edits that file). A dry run has no edit and
+    no hook call: it re-checks the identity once more right before it reports its plan. The edit is in place (mkvpropedit, header only) and keeps the
+    modification time and, because an edit that passes keeps the size too, the file's state entry (size
+    and mtime) stays valid as it is."""
+    def result(status: str, detail: str) -> dict:
+        return {"path": path_str, "status": status, "detail": detail}
+
+    if selected is not None and _changed_since_selected(path, selected):       # under the lock, before anything
+        return result("SKIP", "changed since it was selected")
+    if not path.is_file():
+        return result("SKIP", "file gone after lock")
+    if path.suffix.lower() != ".mkv":
+        return result("SKIP", "not an mkv")
+    # What the final gate compares the file with: what it was when it was SELECTED (the nightly mode) or, for a
+    # file named on the command line, when it was first looked at here. Taken BEFORE the first playback request:
+    # that is a call to Jellyfin, and an import can replace the file while it is made.
+    try:
+        baseline = selected if selected is not None else _selection_identity(os.lstat(path))
+    except OSError:
+        return result("SKIP", "file gone after lock")
+    if _playback_busy():
+        return result("SKIP", "playback active or Jellyfin status unknown; try again later")
+
+    refused: list[str] = []
+
+    def write_refusal() -> str | None:
+        if _playback_busy():
+            refused.append("playback")
+            log(f"meta-strip: playback active or unknown, left alone: {path}")
+            return "playback active or Jellyfin status unknown, left alone"
+        if _changed_since_selected(path, baseline):
+            refused.append("changed")
+            log(f"meta-strip: {path.name} changed while it was read; left alone")
+            return "the file changed, left alone"
+        return None
+
+    res = metaads.strip_metadata_ads(path, dry_run=dry_run, before_write=write_refusal)
+    if dry_run and _changed_since_selected(path, baseline):
+        # A real run asks this in `write_refusal`, right before the edit. A dry run has no edit, so it asks right
+        # before it REPORTS: what it planned and logged would describe a file that is no longer the one selected.
+        log(f"meta-strip: {path.name} changed while it was read; left alone")
+        return result("SKIP", "changed since it was selected")
+    _log_meta_warnings(res, path)
+    if res.status == "FAIL":
+        log(f"meta-strip: {res.detail}: {path}")
+        return result("FAIL", res.detail)
+    if res.status == "FIXED":
+        _log_meta_changes(res, path)
+        return result("FIXED", res.detail)
+    if res.detail.startswith("dry-run") and res.changes:
+        _log_meta_changes(res, path, dry_run=True)
+    elif not res.changes and res.detail.startswith("clean"):
+        log(f"meta-strip clean: {path}")
+    elif res.changes and not refused:       # left alone by the tool itself (hard links, changed since read)
+        log(f"meta-strip: {res.detail}: {path}")
+    return result("SKIP", res.detail)
+
+
+def strip_metadata_file(path_str: str, dry_run: bool = False) -> dict:
+    """`--strip-metadata` for one file: `{path, status: SKIP/FIXED/FAIL, detail}`; never raises. The file
+    is locked and edited under its REAL path (every link and directory spelling resolved): the pipeline
+    locks `.consolidate-<name>.lock` beside the real file, and a lock beside a symlink would not keep
+    it out. The editor itself refuses a symlink, so a link given on the command line stands for its
+    target here, explicitly."""
+    try:
+        real = Path(path_str).resolve()
+        if os.path.islink(path_str):
+            log(f"meta-strip: {path_str} is a symlink; working on the file it points to: {real}")
+        result = _process_file_inner(str(real), dry_run=dry_run, locked=_strip_metadata_locked)
+        return {**result, "path": path_str}
+    except Exception as e:
+        return {"path": path_str, "status": "FAIL",
+                "detail": f"unhandled: {type(e).__name__}: {str(e)[:120]}"}
+
+
+def strip_metadata_selected(path: Path, selected: Selection, dry_run: bool = False) -> dict:
+    """`--strip-metadata-recent` for one selected file: like `strip_metadata_file`, except that the path is
+    NOT resolved (a link is never followed: it is skipped) and the file must still be what was selected
+    (`recent_mkvs` recorded its device, inode, size, modification and change time): checked before the lock,
+    again under it and at the final write gate, always against the identity recorded at discovery. A file
+    replaced, rewritten or turned into a symlink since is SKIPped, never edited."""
+    path_str = str(path)
+    try:
+        if _changed_since_selected(path, selected):
+            return {"path": path_str, "status": "SKIP", "detail": "changed since it was selected"}
+        return _process_file_inner(
+            path_str, dry_run=dry_run,
+            locked=lambda p, s, dry_run=False: _strip_metadata_locked(p, s, dry_run=dry_run, selected=selected))
+    except Exception as e:
+        return {"path": path_str, "status": "FAIL",
+                "detail": f"unhandled: {type(e).__name__}: {str(e)[:120]}"}
+
+
+class Selected(NamedTuple):
+    path: Path
+    identity: Selection                       # device, inode, size, modification and change time in ns, from lstat
+
+
+def recent_mkvs(root: Path, days: float, now: float | None = None) -> list[Selected]:
+    """Every `.mkv` under `root` whose modification time is within the last `days` days, sorted, each with
+    the identity it had when it was selected (`lstat`, so a link is never followed). Symlinked files and
+    symlinked directories are skipped (they are not the library's files: the real one is found under its own
+    name, or is outside the library), and so are hidden directories (`.dupe-recycle`, `.normalize-tmp`),
+    hidden files and the pipeline's `.tmp.mkv` outputs. `root` itself may be a link. A header edit restores
+    the modification time, so a file cleaned once leaves the window with the days; a new import has a fresh
+    one."""
+    cutoff = (time.time() if now is None else now) - days * 86400
+    found = []
+    for r, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and not os.path.islink(os.path.join(r, d))]
+        for f in files:
+            fl = f.lower()
+            if f.startswith(".") or not fl.endswith(".mkv") or fl.endswith(".tmp.mkv"):
+                continue
+            p = Path(r) / f
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue          # gone since the walk: nothing to clean
+            if stat.S_ISREG(st.st_mode) and st.st_mtime >= cutoff:
+                found.append(Selected(p, _selection_identity(st)))
+    return sorted(found)
+
+
 def walk(root: Path):
     # Prune `.normalize-tmp`: its scratch renders were treated as media and got lock files.
     for r, dirs, files in os.walk(root):
@@ -2673,18 +2850,38 @@ def main():
     ap.add_argument("--strip-ads", nargs="+", metavar="FILE",
                     help="remove ad/credit text from the subtitles of already-processed files, "
                          "one at a time, only while Jellyfin is idle")
+    ap.add_argument("--strip-metadata", nargs="+", metavar="FILE",
+                    help="remove ad/credit text from the container title and track names of MKV files, "
+                         "in place, one at a time, only while Jellyfin is idle (attachments, tags and "
+                         "chapter names are only reported)")
+    ap.add_argument("--strip-metadata-recent", nargs="?", const=str(MEDIA_ROOT), metavar="DIR",
+                    help="--strip-metadata for every .mkv under DIR (default: the configured media root, "
+                         "MEDIA_ROOT) modified in the last --days days (the nightly job for new imports); "
+                         "symlinks are skipped")
+    ap.add_argument("--days", type=int, metavar="N",
+                    help="with --strip-metadata-recent: the window in days (default 3)")
     ap.add_argument("--sweep-only", metavar="DIR",
                     help="sweep orphan tmp files / workdirs under DIR and exit")
     ap.add_argument("--no-sweep", action="store_true",
                     help="skip the orphan sweep that runs at the start of --scan")
     ap.add_argument("--dry-run", action="store_true",
                     help="with --sweep-only or --scan: report what would be deleted, delete nothing; "
-                         "with --strip-ads: report what would be stripped")
+                         "with --strip-ads, --strip-metadata or --strip-metadata-recent: report what "
+                         "would be stripped")
     args = ap.parse_args()
 
-    if args.strip_ads and any(v is not None for v in (args.target, args.scan, args.sweep_only)):
-        ap.error("--strip-ads takes its own file list and cannot be combined with a target, "
-                 "--scan or --sweep-only")
+    own = [flag for flag, v in (("--strip-ads", args.strip_ads), ("--strip-metadata", args.strip_metadata),
+                                ("--strip-metadata-recent", args.strip_metadata_recent)) if v is not None]
+    if own and (len(own) > 1 or any(v is not None for v in (args.target, args.scan, args.sweep_only))):
+        ap.error(f"{own[0]} takes its own arguments and cannot be combined with a target, --scan, "
+                 "--sweep-only or another of --strip-ads, --strip-metadata and --strip-metadata-recent")
+    if args.days is not None and args.strip_metadata_recent is None:
+        ap.error("--days only goes with --strip-metadata-recent")
+    if args.days is not None and args.days < 1:
+        ap.error("--days must be at least 1")
+    if args.strip_metadata_recent is not None and not (
+            args.strip_metadata_recent and Path(args.strip_metadata_recent).is_dir()):
+        ap.error(f"--strip-metadata-recent: {args.strip_metadata_recent!r} is not a directory")
 
     if args.sweep_only:
         log(f"sweep-only start: {args.sweep_only} (dry_run={args.dry_run})")
@@ -2692,11 +2889,26 @@ def main():
         _log_sweep_result(res, dry=args.dry_run)
         return 0
 
-    if args.strip_ads:
+    if own:
+        if args.strip_metadata_recent is not None:
+            days = args.days or 3
+            selected = recent_mkvs(Path(args.strip_metadata_recent), days)
+            log(f"strip-metadata-recent: {len(selected)} .mkv file(s) under {args.strip_metadata_recent} "
+                f"modified in the last {days} day(s) (dry_run={args.dry_run})")
+            runs = [lambda sel=sel: strip_metadata_selected(sel.path, sel.identity, dry_run=args.dry_run)
+                    for sel in selected]
+        else:
+            run = strip_ads_file if args.strip_ads else strip_metadata_file
+            runs = [lambda f=f: run(f, dry_run=args.dry_run) for f in (args.strip_ads or args.strip_metadata)]
         failed = 0
-        for f in args.strip_ads:
-            r = strip_ads_file(f, dry_run=args.dry_run)
-            log(f"{r['status']}: {Path(r['path']).name} | {r.get('detail','')}")
+        # A header edit is held against SIGTERM, SIGINT and SIGHUP from the first read until its result line is logged: the
+        # signal waits, and is acted on between two files, with the outcome of the last one on record. (Not for
+        # `--strip-ads`: its remuxes must stay stoppable.)
+        hold = nullcontext if args.strip_ads else metaads.hold_termination
+        for do in runs:
+            with hold():
+                r = do()
+                log(f"{r['status']}: {Path(r['path']).name} | {r.get('detail','')}")
             failed += r["status"] == "FAIL"
         return 1 if failed else 0
 
