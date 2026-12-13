@@ -9,7 +9,7 @@ echo "=== inotify watcher ==="
 systemctl is-active consolidate-watch.service 2>&1
 echo
 echo "=== nightly cron ==="
-crontab -l 2>/dev/null | grep -i consolidate-subs | head -2
+crontab -l 2>/dev/null | grep -v '^[[:space:]]*#' | grep -i consolidate-subs | head -2
 echo
 echo "=== state file ==="
 _sf="$VAR_STATE/consolidate-subs.state.json"

@@ -28,7 +28,11 @@ PATH=$HOME/media-stack/.venv/bin:/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin
 30 5 * * * $HOME/scripts/nightly-watchdog.sh >> $HOME/media-stack/var/log/nightly-watchdog.log 2>&1
 
 # Nightly subtitle consolidation sweep: idempotent backstop for consolidate-watch.service.
-0 5 * * * python3 $HOME/media-stack/consolidate-subs.py --scan $HOME/media-stack/data/media --jobs 2 >> $HOME/media-stack/var/log/consolidate-subs.log 2>&1
+# stdout goes to /dev/null on both consolidate-subs.py entries: its log() already appends every line
+# to var/log/consolidate-subs.log itself, so `>> that-log 2>&1` wrote each line twice (and doubled
+# the FIXED counts consolidate-status.sh reads).  stderr (tracebacks, argparse errors) still lands
+# in the same log.
+0 5 * * * python3 $HOME/media-stack/consolidate-subs.py --scan $HOME/media-stack/data/media --jobs 2 > /dev/null 2>> $HOME/media-stack/var/log/consolidate-subs.log
 
 # Nightly metadata clean-up of NEW imports, 07:00 (after the 05:00 sweep above has had two hours).
 # Release groups and indexers write their names into the container title and track names of the
@@ -43,8 +47,8 @@ PATH=$HOME/media-stack/.venv/bin:/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin
 # it, so the job follows the configured library and not a path baked in here.  The edit puts the
 # modification time back, so a cleaned file ages out of the window and a new import is in it.  A
 # hard-linked file (a seeding torrent's payload) is left alone.  Header edits only, so idle priority
-# is plenty.  Same log as the sweep.
-0 7 * * * nice -n19 ionice -c3 python3 $HOME/media-stack/consolidate-subs.py --strip-metadata-recent --days 3 >> $HOME/media-stack/var/log/consolidate-subs.log 2>&1
+# is plenty.  Same log as the sweep, same stdout-to-/dev/null redirect (see the sweep above).
+0 7 * * * nice -n19 ionice -c3 python3 $HOME/media-stack/consolidate-subs.py --strip-metadata-recent --days 3 > /dev/null 2>> $HOME/media-stack/var/log/consolidate-subs.log
 
 # Daily Bazarr profile audit: fixes profileId=None items added without a default profile.
 30 4 * * * $HOME/media-stack/bazarr-profile-audit.py >> $HOME/media-stack/var/log/bazarr-profile-audit.log 2>&1

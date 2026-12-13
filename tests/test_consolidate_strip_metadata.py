@@ -1391,5 +1391,35 @@ def test_the_cron_entry_runs_nightly_after_the_sweep_with_no_path_of_its_own():
     assert fields[:5] == ["0", "7", "*", "*", "*"] and int(fields[1]) > int(sweep.split()[1])        # after the 05:00 sweep
     command = ours.split(None, 5)[5]
     assert command == ("nice -n19 ionice -c3 python3 $HOME/media-stack/consolidate-subs.py --strip-metadata-recent "
-                       "--days 3 >> $HOME/media-stack/var/log/consolidate-subs.log 2>&1")
+                       "--days 3 > /dev/null 2>> $HOME/media-stack/var/log/consolidate-subs.log")
     assert "data/media" not in ours and "MEDIA_ROOT" not in command         # the default is the configured root
+
+
+def test_consolidate_subs_cron_entries_drop_stdout_because_log_writes_the_file_itself():
+    # log() prints AND appends to var/log/consolidate-subs.log, so `>> log 2>&1` wrote each line twice.
+    lines = [ln for ln in (PROJECT_ROOT / "ops/cron.d/media-stack.crontab").read_text().splitlines()
+             if ln.strip() and not ln.startswith("#") and "consolidate-subs.py" in ln]
+    assert len(lines) == 2
+    for ln in lines:
+        assert ln.endswith(" > /dev/null 2>> $HOME/media-stack/var/log/consolidate-subs.log"), ln
+
+
+def test_a_log_line_that_cannot_reach_its_file_goes_to_stderr(tmp_path, monkeypatch, capsys):
+    # The cron entries send stdout to /dev/null, so a line log() cannot append must not vanish.
+    monkeypatch.setattr(cs, "LOG_FILE", tmp_path)                 # a directory: opening it for append fails
+    cs.log("meta-strip: hello")
+    out, err = capsys.readouterr()
+    assert out.rstrip().endswith("meta-strip: hello") and err.rstrip().endswith("meta-strip: hello")
+
+
+def test_a_log_line_that_reaches_neither_its_file_nor_stderr_does_not_stop_the_run(tmp_path, monkeypatch):
+    class Broken:
+        def write(self, _):
+            raise OSError(28, "No space left on device")
+
+        def flush(self):
+            raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(cs, "LOG_FILE", tmp_path)
+    monkeypatch.setattr(sys, "stderr", Broken())
+    cs.log("meta-strip: hello")                                   # does not raise

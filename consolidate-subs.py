@@ -102,7 +102,10 @@ def log(msg: str) -> None:
         with LOG_FILE.open("a") as fh:
             fh.write(line + "\n")
     except Exception:
-        pass
+        try:                                       # cron sends stdout to /dev/null: keep the line on stderr
+            print(line, file=sys.stderr, flush=True)
+        except Exception:                          # both full or gone: logging never stops the run
+            pass
 
 
 def _log_ads_stripped(what: str, removed: list[str]) -> None:
