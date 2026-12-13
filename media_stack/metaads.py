@@ -1138,13 +1138,6 @@ def _top_level(fd: int, size: int) -> list[tuple[int, int, int, int]] | None:
     return None
 
 
-def _media_start(fd: int, size: int) -> int | None:
-    """Where the first Cluster (the first block of audio, video or subtitles) starts, or None (the caller
-    leaves the file alone)."""
-    elements = _top_level(fd, size)
-    return None if elements is None else elements[-1][1]
-
-
 def _children(body: bytes, *, ordered: bool = False) -> list | None:
     """The children of an EBML master element's `body`, as a comparable tree: `(id, value bytes)` for a leaf,
     `(id, number)` for an integer element (`_UINT_IDS`), `(id, children)` for a master of `_MASTER_IDS`;
@@ -1752,7 +1745,7 @@ class _EditorWatch:
         os.write(self.write_fd, f"{os.getpid()}\n".encode())
         _ignore_termination()
 
-    def tick(self, signum: int, frame: object) -> None:
+    def tick(self, signum: int, _frame: object) -> None:
         if self.grew_to is not None:
             return
         if self.pid is None:
