@@ -2,14 +2,18 @@
 
 The planner is pure and tested on `mkvmerge -J`-shaped dicts and tag/chapter XML. The executor is
 tested on a real one-second MKV built in tmp (`tests/_tinymkv.py`: ffmpeg and mkvmerge), the one
-suite that runs the Matroska tools; it is skipped when they are missing. Tags and chapters are never
-edited: the tests pin that (no `--tags`, no `--chapters`, the bytes `mkvextract` prints are identical
-after an edit) and that what is only reported stays as it is.
+suite that runs the Matroska tools; it is skipped when they are missing. Chapters and attachments are
+never edited and `strip_metadata_ads` never writes a tag (no `--tags`, no `--chapters`, the bytes
+`mkvextract` prints are identical after a name edit): the tests pin that. Hidden tags are voided only by
+`void_ad_tags`, in place, with EBML Voids of the same length: the pure rule, the Void encoder and the walk
+are tested on bytes, and the executor on the real file.
 """
 
 import dataclasses
+import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -18,6 +22,7 @@ import threading
 import time
 import zlib
 import xml.etree.ElementTree as ET
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -1032,55 +1037,114 @@ def test_a_tag_that_targets_an_attachment_changes_nothing_because_no_attachment_
     assert [k.file_name for k in plan.kept_attachments] == ["a.png", "b.png"] and plan.empty and plan.describe() == []
 
 
-# --- hidden tags: reported, never edited ---
+# --- hidden tags: voided by `void_ad_tags` (tag_is_voided), else reported; never a plan item ---
 
 def _warned(*tags, tracks=()):
     return plan_metadata_cleanup(_ident(tracks), list(tags)).tag_warnings
 
 
-@pytest.mark.parametrize("name", sorted(metaads.RELEASE_TEXT_TAGS))
-def test_every_release_text_tag_is_reported_whatever_it_says(name):
+REPORT_ONLY_TAGS = {"ARTIST", "COPYRIGHT", "PRODUCTION_COPYRIGHT", "PUBLISHER", "LABEL"}      # can hold a real credit
+
+
+def test_the_voided_names_are_release_text_names_and_the_report_only_ones_are_the_rest():
+    assert metaads.VOIDED_TAGS <= metaads.RELEASE_TEXT_TAGS
+    assert metaads.RELEASE_TEXT_TAGS - metaads.VOIDED_TAGS == REPORT_ONLY_TAGS | {"HANDLER_NAME"}
+
+
+@pytest.mark.parametrize("name", sorted(REPORT_ONLY_TAGS))
+def test_a_release_text_tag_the_rule_leaves_is_reported_whatever_it_says(name):
     plan = plan_metadata_cleanup(_ident(), [_tag((name, "Some perfectly plain words"))])
     assert plan.tag_warnings == [
-        f"tag {name}='Some perfectly plain words' (global; release-text tag): left as it is (tags are not edited)"]
-    assert plan.empty and plan.describe() == []              # nothing to edit: a tag is never an edit
+        f"tag {name}='Some perfectly plain words' (global; release-text tag): left as it is (report only)"]
+    assert plan.empty and plan.describe() == []              # nothing to edit: a tag is never a plan item
+    assert not metaads.tag_is_voided(name, "Some perfectly plain words")
+
+
+@pytest.mark.parametrize("name", sorted(metaads.RELEASE_TEXT_TAGS - REPORT_ONLY_TAGS))
+def test_a_tag_the_rule_voids_is_no_longer_reported_and_is_still_no_plan_item(name):
+    plan = plan_metadata_cleanup(_ident(), [_tag((name, "Some perfectly plain words"))])
+    assert metaads.tag_is_voided(name, "Some perfectly plain words")
+    assert plan.tag_warnings == [] and plan.empty and plan.describe() == []
 
 
 def test_release_text_names_match_in_any_case_and_are_shown_as_written():
-    assert [w.split(" (")[0] for w in _warned(_tag(("Comment", "x")))] == ["tag Comment='x'"]
+    assert [w.split(" (")[0] for w in _warned(_tag(("Artist", "x")))] == ["tag Artist='x'"]
+    assert metaads.tag_is_voided(" comment ", "x") and metaads.tag_is_voided("Comment", "x")
 
 
-def test_the_examples_from_the_audit_are_reported():
-    warned = _warned(
+def test_the_examples_from_the_audit_are_voided_or_reported():
+    tags = (
         _tag(("COMMENT", "GalaxyRG - The.Intern.2015.2160p"), ("COMMENT", "Hello Bitches(:"),
              ("ARTIST", "UnknOwN"), ("COPYRIGHT", "UnknOwN"), ("FILENAME", "BEN.THE.MEN.TORRENTS.jpg"),
              ("MIMETYPE", "image/jpeg"), ("GROUP", "HHWEB"), ("SOURCE", "WEB-DL")),
         _tag(("HANDLER_NAME", "Ups.2010.1080p.BrRip.x264.BOKUTOX.YIFY.mkv.264#trackID=1"), ("VIDEOAI", "x"),
              track=1000),
-        _tag(("HANDLER_NAME", "SEPH1"), track=1001),
-        tracks=[_track(0, "video"), _track(1, "audio")])
-    assert [w.split("=")[0] for w in warned] == [
-        "tag COMMENT", "tag COMMENT", "tag ARTIST", "tag COPYRIGHT", "tag FILENAME", "tag MIMETYPE", "tag GROUP",
-        "tag HANDLER_NAME", "tag HANDLER_NAME"]
-    assert "(track 0; ad text in the value)" in warned[7] and "(track 1; release-text tag)" in warned[8]
+        _tag(("HANDLER_NAME", "SEPH1"), track=1001))
+    warned = _warned(*tags, tracks=[_track(0, "video"), _track(1, "audio")])
+    assert [w.split("=")[0] for w in warned] == ["tag ARTIST", "tag COPYRIGHT"]           # the rest is voided
+    voided = [(s.findtext("Name"), s.findtext("String")) for t in tags for s in t.iter("Simple")
+              if metaads.tag_is_voided(s.findtext("Name"), s.findtext("String"))]
+    assert voided == [
+        ("COMMENT", "GalaxyRG - The.Intern.2015.2160p"), ("COMMENT", "Hello Bitches(:"), ("FILENAME", "BEN.THE.MEN.TORRENTS.jpg"),
+        ("MIMETYPE", "image/jpeg"), ("GROUP", "HHWEB"), ("HANDLER_NAME", "Ups.2010.1080p.BrRip.x264.BOKUTOX.YIFY.mkv.264#trackID=1"),
+        ("HANDLER_NAME", "SEPH1")]
 
 
-def test_an_ad_in_the_value_of_any_tag_is_reported_and_an_empty_value_is_not():
-    warned = _warned(_tag(("SOURCE", ""), ("PLAIN", "   "), ("SOURCE", "www.yts.mx"), ("SOURCE", "WEB-DL"),
-                          ("WRITING_FRONTEND", "mkvmerge GUI v65"), ("X", "visit @someone"), ("COMMENT", "")))
-    assert [(w.split(" (")[0], w.split("; ")[1].split(")")[0]) for w in warned] == [
-        ("tag SOURCE='www.yts.mx'", "ad text in the value"), ("tag X='visit @someone'", "ad text in the value")]
+def test_an_ad_in_the_value_of_a_tag_no_name_selects_is_reported_never_voided_and_an_empty_value_is_nothing():
+    tag = _tag(("SOURCE", ""), ("PLAIN", "   "), ("SOURCE", "www.yts.mx"), ("SOURCE", "WEB-DL"),
+               ("WRITING_FRONTEND", "mkvmerge GUI v65"), ("X", "visit @someone"), ("COMMENT", ""), ("TITLE", "www.yts.mx"),
+               ("Y", "Mkvking.com"), ("Z", "mail rip@example.com"))
+    assert [(w.split(" (")[0], w.split("; ")[1].split(")")[0]) for w in _warned(tag)] == [
+        ("tag SOURCE='www.yts.mx'", "ad text in the value"), ("tag X='visit @someone'", "ad text in the value"),
+        ("tag TITLE='www.yts.mx'", "ad text in the value"), ("tag Y='Mkvking.com'", "ad text in the value"),
+        ("tag Z='mail rip@example.com'", "ad text in the value")]                 # reported (has_ad_signal), none voided
+    assert not any(metaads.tag_is_voided(s.findtext("Name"), s.findtext("String") or "") for s in tag.iter("Simple"))
+
+
+@pytest.mark.parametrize("name,value", [
+    ("ARTIST", "will.i.am"), ("ARTIST", "https://example.com/x"), ("ARTIST", "see www.example.com"),
+    ("COPYRIGHT", "rip@example.com"), ("COPYRIGHT", "a.b@mail.co.uk"), ("COPYRIGHT", "2.0@44.1kHz"),
+    ("COPYRIGHT", "Licensed under CC BY 4.0, https://creativecommons.org/licenses/by/4.0/"),      # a legitimate link
+    ("PRODUCTION_COPYRIGHT", "http://example.org/x"), ("PUBLISHER", "https://example.org/x"), ("PUBLISHER", "released by @someone"),
+    ("LABEL", "Mkvking.com"), ("SOURCE", "cover.fr.jpg"), ("SOURCE", "www.yts.mx"), ("DESCRIPTION", "Visit torrentgalaxy.to"),
+    ("DESCRIPTION", "Visit http://example.org/x"), ("PLAIN", "GalaxyRG x264-YIFY"),
+])
+def test_a_value_never_voids_a_tag_a_name_does_not_it_is_reported_when_it_looks_like_an_ad(name, value):
+    assert not metaads.tag_is_voided(name, value)
+    reported = _warned(_tag((name, value)))
+    assert bool(reported) is (has_ad_signal(value) or name in metaads.RELEASE_TEXT_TAGS)
+    assert all("left as it is (report only)" in w for w in reported)
+
+
+def test_a_creative_commons_link_in_a_copyright_is_kept_and_reported():
+    value = "Creative Commons BY 4.0 https://creativecommons.org/licenses/by/4.0/"
+    assert not metaads.tag_is_voided("COPYRIGHT", value)
+    assert [w.split(" (")[0] for w in _warned(_tag(("COPYRIGHT", value)))] == [f"tag COPYRIGHT={metaads._q(value)}"]
+    body, parsed = _walk(_tag_el(_simple_el("COPYRIGHT", value), _simple_el("SOURCE", "WEB")))
+    assert _applied(body, parsed)[:2] == ([], Counter())
+
+
+def test_a_name_still_voids_whatever_the_value_says_even_a_long_one_and_a_long_value_voids_nothing_else():
+    long = "a." * 5000 + "com"
+    assert metaads.tag_is_voided("COMMENT", long) and metaads.tag_is_voided("COMMENT", "cover.fr.jpg")
+    assert not metaads.tag_is_voided("SOURCE", "www." + "a" * 5000)
+
+
+def test_a_long_value_is_not_judged_for_the_strict_signal_either():
+    assert not metaads.tag_is_voided("SOURCE", "www." + "a" * 5000)
 
 
 @pytest.mark.parametrize("value", ["SoundHandler", "VideoHandler", "GPAC ISO Audio Handler", "subtitlehandler"])
 def test_an_mp4_muxers_stock_handler_name_is_silent_unless_it_carries_an_ad(value):
-    assert _warned(_tag(("HANDLER_NAME", value), track=1000)) == []
-    assert len(_warned(_tag(("HANDLER_NAME", value + " www.example.com"), track=1000))) == 1
+    assert _warned(_tag(("HANDLER_NAME", value), track=1000)) == [] and not metaads.tag_is_voided("HANDLER_NAME", value)
+    assert _warned(_tag(("HANDLER_NAME", value + " www.example.com"), track=1000)) == []        # voided, so not reported
+    assert metaads.tag_is_voided("HANDLER_NAME", value + " www.example.com")
 
 
-def test_a_handler_name_that_names_a_group_is_reported_and_a_vendor_id_is_not():
-    assert [w.split(" (")[0] for w in _warned(_tag(("HANDLER_NAME", "SEPH1"), track=1000))] == ["tag HANDLER_NAME='SEPH1'"]
+def test_a_handler_name_that_names_a_group_is_voided_and_a_vendor_id_is_neither_voided_nor_reported():
+    assert _warned(_tag(("HANDLER_NAME", "SEPH1"), track=1000)) == [] and metaads.tag_is_voided("HANDLER_NAME", "SEPH1")
     assert _warned(_tag(("VENDOR_ID", "[0][0][0][0]"), track=1000)) == []
+    assert not metaads.tag_is_voided("VENDOR_ID", "[0][0][0][0]")
 
 
 def test_ordinary_tags_and_plain_descriptions_are_silent():
@@ -1100,23 +1164,23 @@ def test_markers_statistics_and_ids_are_never_reported(name, value):
 
 def test_scopes_say_where_a_tag_was():
     warned = _warned(
-        _tag(("COMMENT", "x")),
-        _tag(("COMMENT", "x"), track=1002),
-        _tag(("COMMENT", "x"), track=[1001, 1002]),
-        _tag(("COMMENT", "x"), type_value="70"),
-        _tag(("FILENAME", "x.jpg"), extra_targets=[("AttachmentUID", 5)]),
-        _tag(("COMMENT", "x"), track=7, extra_targets=[("ChapterUID", 5), ("EditionUID", 6)]),
+        _tag(("ARTIST", "x")),
+        _tag(("ARTIST", "x"), track=1002),
+        _tag(("ARTIST", "x"), track=[1001, 1002]),
+        _tag(("ARTIST", "x"), type_value="70"),
+        _tag(("COPYRIGHT", "x.jpg"), extra_targets=[("AttachmentUID", 5)]),
+        _tag(("ARTIST", "x"), track=7, extra_targets=[("ChapterUID", 5), ("EditionUID", 6)]),
         tracks=[_track(0, "video"), _track(1, "audio"), _track(2, "audio")])
     assert [w.split(" (")[1].split(";")[0] for w in warned] == [
         "global", "track 2", "track 1,2", "global", "attachment", "track uid 7 + edition + chapter"]
 
 
 def test_a_nested_tag_is_reported_and_the_tags_are_not_changed_by_planning():
-    parent = _with(_simple("ORIGINAL"), ("COMMENT", "x"), ("SOURCE", "BluRay"))
+    parent = _with(_simple("ORIGINAL"), ("ARTIST", "x"), ("SOURCE", "BluRay"))
     tag = _tag(parent, ("SOURCE", "WEB"))
     before = ET.tostring(tag)
     plan = plan_metadata_cleanup(_ident(), [tag])
-    assert [w.split(" (")[0] for w in plan.tag_warnings] == ["tag COMMENT='x'"]
+    assert [w.split(" (")[0] for w in plan.tag_warnings] == ["tag ARTIST='x'"]
     assert ET.tostring(tag) == before
 
 
@@ -1124,12 +1188,13 @@ def test_a_binary_tag_has_no_text_to_judge_and_a_long_value_is_not_judged_for_ad
     assert _warned(_tag(_simple("COMMENT", binary="AAAA"), _simple("COVER", binary="AAAA"))) == []
     long = "a." * 5000 + "com"
     assert _warned(_tag(("SOURCE", long))) == []
-    assert [w.split(" (")[0].split("=")[0] for w in _warned(_tag(("COMMENT", long)))] == ["tag COMMENT"]
+    assert [w.split(" (")[0].split("=")[0] for w in _warned(_tag(("ARTIST", long)))] == ["tag ARTIST"]
+    assert metaads.tag_is_voided("COMMENT", long) and not metaads.tag_is_voided("SOURCE", long)       # a name voids it, an ad needs a judgement
 
 
 def test_a_plan_can_not_say_anything_about_a_tag_edit():
     """The structure of the plan is the contract: it names a title, names and attachments, nothing else."""
-    plan = plan_metadata_cleanup(_ident(), [_tag(("COMMENT", "GalaxyRG"))])
+    plan = plan_metadata_cleanup(_ident(), [_tag(("ARTIST", "GalaxyRG"), ("COMMENT", "GalaxyRG"))])
     assert {f for f in vars(plan)} == {"title", "track_names", "kept_names", "unknown_names", "unshrunk_names", "held_names",
                                         "kept_attachments", "tag_warnings", "chapter_warnings"}
     assert not hasattr(plan, "tags") and not hasattr(plan, "tags_after") and not hasattr(plan, "chapters")
@@ -1289,13 +1354,13 @@ def test_describe_lists_every_edit_with_its_old_value_and_the_warnings_are_separ
     plan = plan_metadata_cleanup(
         _ident([_track(0, "video", "KONTRAST")], title="PSArips.com | Napoleon",
                attachments=[_att(1, "mkvking.png", "image/png", size=308)]),
-        [_tag(("COMMENT", "Hello Bitches(:"))], _chapters(["a@b.com"]))
+        [_tag(("ARTIST", "Hello Bitches(:"))], _chapters(["a@b.com"]))
     assert plan.describe() == [
         "remove container title 'PSArips.com | Napoleon'",
         "remove track 0 (video) name 'KONTRAST'"]                          # an attachment, a tag and a chapter are no edit
     assert plan.warnings() == [
         "attachment 'mkvking.png' (image/png) left as it is (attachments are not deleted)",
-        "tag COMMENT='Hello Bitches(:' (global; release-text tag): left as it is (tags are not edited)",
+        "tag ARTIST='Hello Bitches(:' (global; release-text tag): left as it is (report only)",
         "chapter 1 name 'a@b.com' has ad text: left as it is (chapter names are not edited)"]
 
 
@@ -1363,11 +1428,11 @@ def test_a_real_file_gets_its_title_and_names_cleaned_and_nothing_else_changed(t
     # the tags and the chapters: not a byte of what mkvextract prints is different (nothing was rewritten)
     assert _raw(tiny, "tags") == before_tags and _raw(tiny, "chapters") == before_chapters
     assert b"GalaxyRG - Hello Bitches" in _raw(tiny, "tags") and b"www.torrentgalaxy.to" in _raw(tiny, "chapters")
-    # the result reports what it did and what it left: four edits, nine things only reported
+    # the result reports what it did and what it left: four edits, four things only reported (the tags that
+    # `void_ad_tags` takes are not reported by this step)
     assert result.changes[0].startswith("remove container title 'PSArips.com") and len(result.changes) == 4
     assert sorted(w.split("=")[0].split(" name ")[0].split(" (")[0] for w in result.warnings) == [
-        "attachment 'mkvking.png'", "attachment 'release.nfo'", "chapter 2", "tag ARTIST", "tag COMMENT", "tag FILENAME",
-        "tag GROUP", "tag HANDLER_NAME", "tag MIMETYPE"]
+        "attachment 'mkvking.png'", "attachment 'release.nfo'", "chapter 2", "tag ARTIST"]
     assert tiny.stat().st_mtime_ns == OLD_MTIME_NS and result.mtime_restored
     assert tiny.stat().st_size == before_size and "size" not in result.detail                  # an edit that passes keeps it
 
@@ -1377,7 +1442,7 @@ def test_a_second_run_finds_nothing_to_edit_and_writes_nothing(tiny):
     assert REAL_STRIP(tiny).status == "FIXED"
     snapshot = _snapshot_of(tiny)
     again = REAL_STRIP(tiny)
-    assert (again.status, again.changes) == ("SKIP", []) and again.detail == "nothing to remove; 9 warning(s)"
+    assert (again.status, again.changes) == ("SKIP", []) and again.detail == "nothing to remove; 4 warning(s)"
     assert _snapshot_of(tiny) == snapshot
 
 
@@ -1386,7 +1451,7 @@ def test_a_dry_run_reports_the_changes_and_leaves_the_file_alone(tiny):
     snapshot = _snapshot_of(tiny)
     result = REAL_STRIP(tiny, dry_run=True)
     assert result.status == "SKIP" and result.detail.startswith("dry-run: would remove 4") and len(result.changes) == 4
-    assert len(result.warnings) == 9 and _snapshot_of(tiny) == snapshot
+    assert len(result.warnings) == 4 and _snapshot_of(tiny) == snapshot
 
 
 @needs_tools
@@ -1726,7 +1791,7 @@ def test_a_clean_hard_linked_file_is_just_clean(tiny, tmp_path):
     assert REAL_STRIP(tiny).status == "FIXED"
     os.link(tiny, tmp_path / "payload.mkv")
     again = REAL_STRIP(tiny)
-    assert again.status == "SKIP" and again.detail == "nothing to remove; 9 warning(s)" and again.changes == []
+    assert again.status == "SKIP" and again.detail == "nothing to remove; 4 warning(s)" and again.changes == []
 
 
 @needs_tools
@@ -1885,7 +1950,40 @@ def test_a_file_whose_only_ad_is_an_attachment_is_untouched_with_a_warning(tmp_p
 
     assert result.status == "SKIP" and result.detail == "nothing to remove; 3 warning(s)" and path.read_bytes() == snapshot
     assert result.warnings[0] == "attachment 'a.png' (image/png) left as it is (attachments are not deleted)"
+    # the FILENAME and MIMETYPE tags target that attachment: they describe it, so they are reported and not voided
     assert [w.split(" (")[0] for w in result.warnings[1:]] == ["tag FILENAME='a.png'", "tag MIMETYPE='image/png'"]
+    assert all("(attachment; release-text tag)" in w for w in result.warnings[1:])
+    clean = _void_of(path)
+    assert clean.status == "SKIP" and clean.detail.startswith("clean") and path.read_bytes() == snapshot
+
+
+@needs_tools
+def test_a_filename_and_mimetype_tag_of_an_attachment_are_kept_and_a_global_one_is_voided(tmp_path):
+    path, uid = _tagged_attachments(tmp_path, title="", names=("a.png",))
+    both = ('<?xml version="1.0"?><Tags><Tag><Targets><TargetTypeValue>50</TargetTypeValue><AttachmentUID>%d</AttachmentUID></Targets>'
+            "<Simple><Name>FILENAME</Name><String>a.png</String></Simple><Simple><Name>MIMETYPE</Name><String>image/png</String></Simple>"
+            "<Simple><Name>COMMENT</Name><String>GalaxyRG</String></Simple></Tag>"
+            "<Tag><Targets><TargetTypeValue>50</TargetTypeValue></Targets>"
+            "<Simple><Name>FILENAME</Name><String>a.png</String></Simple><Simple><Name>MIMETYPE</Name><String>image/png</String></Simple>"
+            "<Simple><Name>SOURCE</Name><String>WEB-DL</String></Simple></Tag></Tags>" % uid)
+    (tmp_path / "both.xml").write_text(both)
+    subprocess.run(["mkvpropedit", str(path), "--tags", f"all:{tmp_path / 'both.xml'}"], check=True, capture_output=True, timeout=60)
+    os.utime(path, ns=(1_500_000_000_000_000_000, OLD_MTIME_NS))
+    assert _pairs_of(path)[("FILENAME", "a.png")] == 2
+    reported = REAL_STRIP(path).warnings
+    assert [w.split(" (")[0] for w in reported if w.startswith("tag")] == ["tag FILENAME='a.png'", "tag MIMETYPE='image/png'"]
+    assert all("(attachment;" in w for w in reported if w.startswith("tag"))               # only the attachment's are reported
+
+    result = _void_of(path)
+
+    assert (result.status, result.detail) == ("FIXED", "voided 3 tag(s)"), result
+    assert sorted(c.split(" (")[0] for c in result.changes) == ["void tag COMMENT='GalaxyRG'", "void tag FILENAME='a.png'",
+                                                                "void tag MIMETYPE='image/png'"]
+    assert all("(attachment" not in c or "COMMENT" in c for c in result.changes)
+    after = metaads._parse(_raw(path, "tags"), "Tags")
+    kept = [(metaads._targets_attachment(tag), simple.findtext("Name")) for tag in after.findall("Tag") for simple in tag.iter("Simple")]
+    assert sorted(kept) == [(False, "SOURCE"), (True, "FILENAME"), (True, "MIMETYPE")]      # the attachment's two stay, the global two went
+    assert _void_of(path).detail.startswith("clean") and path.stat().st_mtime_ns == OLD_MTIME_NS
 
 
 # --- the read-back compares the header as raw EBML, and the tags and chapters as bytes ---
@@ -4200,3 +4298,833 @@ def test_a_symlinked_path_is_a_skip_for_the_editor_and_dangling_or_not_the_targe
             result = REAL_STRIP(target, dry_run=dry_run)
             assert (result.status, result.detail) == ("SKIP", "a symlink: left alone (name the file it points to)")
     assert real.read_bytes() == snapshot and link.is_symlink() and dangling.is_symlink()
+
+
+# --- void_ad_tags: hidden tags overwritten in place with EBML Voids of the same length ---
+
+SIMPLE, TAG_ELEMENT, TARGETS, TAG_NAME, TAG_STRING, TAG_LANGUAGE = 0x67C8, 0x7373, 0x63C0, 0x45A3, 0x4487, 0x447A
+
+
+def _simple_el(name, value=None, *extra):
+    parts = [_el(TAG_NAME, name.encode())] + ([_el(TAG_STRING, value.encode())] if value is not None else [])
+    return _el(SIMPLE, b"".join(parts) + b"".join(extra))
+
+
+def _tag_el(*simples, crc=False, targets=True):
+    body = (_el(TARGETS, _uint(0x68CA, 50)) if targets else b"") + b"".join(simples)
+    return _el(TAG_ELEMENT, _crc_of(body) if crc else body)
+
+
+def _walk(*tags, crc=False):
+    """The walk of `tags` (Tag elements) as the body of a Tags element that starts at offset 1000."""
+    body = b"".join(tags)
+    return body, metaads._read_tags(_crc_of(body) if crc else body, 1000)
+
+
+def _applied(body, parsed):
+    """`(ranges, gone, body with the voids applied)` for `parsed`, the walk of `body` made by `_walk` (no CRC)."""
+    ranges, gone = metaads._voids_in_tags(parsed)
+    out = bytearray(body)
+    for offset, length in ranges:
+        out[offset - 1000:offset - 1000 + length] = metaads.void_bytes(length)
+    return ranges, gone, bytes(out)
+
+
+@pytest.mark.parametrize("name,value,voided", [
+    *[(n, "plain words", True) for n in sorted(metaads.VOIDED_TAGS)],
+    ("comment", "plain words", True), ("  Group ", "HHWEB", True), ("HANDLER_NAME", "SEPH1", True),
+    ("HANDLER_NAME", "SoundHandler", False), ("HANDLER_NAME", "GPAC ISO Audio Handler", False),
+    ("HANDLER_NAME", "SoundHandler www.example.com", True),
+    *[(n, "Paramount Pictures", False) for n in sorted(metaads.RELEASE_TEXT_TAGS - metaads.VOIDED_TAGS - {"HANDLER_NAME"})],
+    ("ARTIST", "UnknOwN", False), ("ARTIST", "www.yts.mx", False), ("PUBLISHER", "released by @someone", False),
+    ("COMMENT", "", False), ("COMMENT", "   ", False), ("GROUP", "\n", False),
+    ("SOURCE", "WEB-DL", False), ("SOURCE", "www.yts.mx", False), ("ENCODER", "Lavc58.134.100 libx264", False),
+    ("TITLE", "www.yts.mx", False), ("title", "GalaxyRG", False), ("TITLE", "A Collection", False),
+    *[(n, "www.example.com", False) for n in ("CONSOLIDATED_SUBS", "NORMALIZED_AUDIO", "_STATISTICS_WRITING_APP", "BPS", "IMDB",
+                                            "tmdb", "TVDB2", "IMDB_ID")],
+    ("COMMENT", "www.example.com", True),
+])
+def test_the_void_rule(name, value, voided):
+    assert metaads.tag_is_voided(name, value) is voided
+
+
+@pytest.mark.parametrize("name,value,attached,voided", [
+    ("FILENAME", "a.png", False, True), ("FILENAME", "a.png", True, False), ("MIMETYPE", "image/png", False, True),
+    ("MIMETYPE", "image/png", True, False), ("filename", "a.png", True, False),
+    ("FILENAME", "www.torrentgalaxy.to.jpg", True, False), ("FILENAME", "cover.fr.jpg", True, False),     # what it says is no reason
+    ("FILENAME", "BEN.THE.MEN.TORRENTS.jpg", True, False),                    # (a group name without an ad pattern is no signal)
+    ("COMMENT", "x", True, True), ("GROUP", "HHWEB", True, True), ("HANDLER_NAME", "SEPH1", True, True),
+    ("ARTIST", "UnknOwN", True, False), ("SOURCE", "WEB-DL", True, False),
+])
+def test_a_filename_or_mimetype_tag_that_targets_an_attachment_is_not_voided_by_name(name, value, attached, voided):
+    assert metaads.tag_is_voided(name, value, attached) is voided
+    assert metaads.tag_is_voided(name, value) is (voided or name.upper() in ("FILENAME", "MIMETYPE"))      # the default: no attachment
+
+
+def test_the_rule_does_not_judge_a_value_too_long_for_an_ad_but_a_name_still_voids():
+    long = "a." * 5000 + "com"
+    assert not metaads.tag_is_voided("SOURCE", long) and metaads.tag_is_voided("GROUP", long)
+
+
+@pytest.mark.parametrize("length", [*range(2, 80), 255, 256, 5000, 70_000, 1 << 24])
+def test_a_void_is_one_void_element_of_exactly_the_length_asked(length):
+    void = metaads.void_bytes(length)
+    assert len(void) == length and void[0] == 0xEC
+    element_id, header, size = metaads._element_at(void[:12])
+    assert (element_id, header + size) == (0xEC, length) and set(void[header:]) <= {0}
+
+
+def test_void_encodings_and_the_lengths_that_are_no_void():
+    assert metaads.void_bytes(9) == b"\xEC\x01" + bytes(7) and metaads.void_bytes(12) == b"\xEC\x01" + bytes(6) + b"\x03" + bytes(3)
+    assert metaads.void_bytes(2) == b"\xEC\x80" and metaads.void_bytes(3) == b"\xEC\x81\x00" and metaads.void_bytes(8) == b"\xEC\x86" + bytes(6)
+    for length in (-1, 0, 1):
+        with pytest.raises(ValueError):
+            metaads.void_bytes(length)
+
+
+def test_the_walk_reads_names_values_offsets_nesting_voids_and_crcs():
+    inner = _simple_el("COMMENT", "nested")
+    outer = _simple_el("ORIGINAL", "x", inner, _el(VOID, b"\x00" * 3), _el(TAG_LANGUAGE, b"und"))
+    plain = _simple_el(" handler_name ", "SEPH1", _el(0x447B, b"und"), _el(0x4484, b"\x01"), _el(0x4485, b"\x01\x02"))
+    body, parsed = _walk(_tag_el(plain, outer), _el(VOID, b"\x00" * 5), _tag_el(_simple_el("A"), crc=True, targets=False))
+    assert parsed.crc is False and len(parsed.tags) == 2
+    first, second = parsed.tags
+    assert (first.crc, second.crc) == (False, True) and second.simples[0].value == ""
+    [seph, original] = first.simples
+    assert (seph.name, seph.value, seph.nested) == ("HANDLER_NAME", "SEPH1", [])
+    assert (original.name, original.value) == ("ORIGINAL", "x") and [(n.name, n.value) for n in original.nested] == [("COMMENT", "nested")]
+    for element in (first, seph, original, original.nested[0], second):                  # offsets are absolute, lengths whole elements
+        raw = body[element.offset - 1000:element.offset - 1000 + element.length]
+        assert raw[:2] in (b"\x73\x73", b"\x67\xC8") and metaads._element_at(raw[:12])[1] + metaads._element_at(raw[:12])[2] == element.length
+    assert body[seph.offset - 1000:seph.offset - 1000 + seph.length] == plain
+    assert _walk(_tag_el(plain), crc=True)[1].crc is True
+
+
+def test_the_walk_takes_a_value_up_to_its_padding_and_replaces_bytes_that_are_no_utf8():
+    _, parsed = _walk(_tag_el(_el(SIMPLE, _el(TAG_NAME, b"comment\x00\x00") + _el(TAG_STRING, b"caf\xc3\xa9\x00\x00")),
+                              _el(SIMPLE, _el(TAG_NAME, b"X") + _el(TAG_STRING, b"\xff\xfeab"))))
+    assert [(s.name, s.value) for s in parsed.tags[0].simples] == [("COMMENT", "café"), ("X", "��ab")]
+
+
+@pytest.mark.parametrize("data,why", [
+    (_el(0x4242, b"x"), "holds an element the walk does not know"),                       # an element of no known kind
+    (b"\x73\x73\xFF", "unknown size"),                                                    # unknown size
+    (_el(TAG_ELEMENT, b"x" * 10)[:-3], "runs past its parent"),                           # runs past the end
+    (b"\x00\x01\x02", "not well-formed"),                                                 # not EBML
+    (_el(TAG_ELEMENT, _el(0x4242, b"x")), "a Tag holds an element the walk does not know"),
+    (_el(TAG_ELEMENT, _el(SIMPLE, _el(0x4242, b"x"))), "a SimpleTag holds an element the walk does not know"),
+    (_el(TAG_ELEMENT, _el(SIMPLE, b"\x45\xA3\xFF")), "unknown size"),
+    (_el(TAG_ELEMENT, _el(SIMPLE, _el(TAG_NAME, b"abc")[:-1])), "runs past"),
+])
+def test_a_tags_body_the_walk_does_not_understand_is_refused(data, why):
+    with pytest.raises(metaads._Refused, match=why):
+        metaads._read_tags(data, 0)
+
+
+def test_tags_nested_too_deep_are_refused():
+    deep = _simple_el("A", "x")
+    for _ in range(12):
+        deep = _simple_el("A", "x", deep)
+    with pytest.raises(metaads._Refused, match="too deep"):
+        metaads._read_tags(_tag_el(deep), 0)
+
+
+def test_the_rule_voids_each_offending_simpletag_and_the_result_walks_the_same_with_the_rest_intact():
+    keep = [_simple_el("ARTIST", "UnknOwN"), _simple_el("IMDB", "tt1"), _simple_el("TITLE", "www.x.com"), _simple_el("SOURCE", "WEB-DL")]
+    bad = [_simple_el("COMMENT", "GalaxyRG - x"), _simple_el("HANDLER_NAME", "SEPH1"), _simple_el("GROUP", "HHWEB")]
+    body, parsed = _walk(_tag_el(keep[0], bad[0], keep[1], bad[1], keep[2]), _tag_el(bad[2], keep[3]))
+    ranges, gone, after = _applied(body, parsed)
+    assert [(o - 1000, n) for o, n in ranges] == [(body.index(bad[i]), len(bad[i])) for i in (0, 1, 2)]
+    assert gone == {("COMMENT", "GalaxyRG - x"): 1, ("HANDLER_NAME", "SEPH1"): 1, ("GROUP", "HHWEB"): 1}
+    assert len(after) == len(body)
+    assert all(keep_el in after for keep_el in keep) and not any(bad_el in after for bad_el in bad)
+    again = metaads._read_tags(after, 1000)                                    # a Void between children is read and ignored
+    assert [[s.name for s in t.simples] for t in again.tags] == [["ARTIST", "IMDB", "TITLE"], ["SOURCE"]]
+    assert metaads._voids_in_tags(again) == ([], Counter())
+
+
+def test_a_tag_whose_every_simpletag_goes_is_voided_whole_and_a_tag_without_any_is_left_alone():
+    ads = _tag_el(_simple_el("COMMENT", "x"), _simple_el("GROUP", "HHWEB"))
+    filename = _simple_el("FILENAME", "a.jpg")
+    body, parsed = _walk(ads, _tag_el(filename, _simple_el("SOURCE", "WEB-DL")), _tag_el())
+    ranges, gone, after = _applied(body, parsed)
+    assert [(o - 1000, n) for o, n in ranges] == [(0, len(ads)), (body.index(filename), len(filename))]
+    assert gone == {("COMMENT", "x"): 1, ("GROUP", "HHWEB"): 1, ("FILENAME", "a.jpg"): 1}
+    assert len(after) == len(body) and after[:len(ads)] == metaads.void_bytes(len(ads))      # Targets and all: one Void
+    assert [len(t.simples) for t in metaads._read_tags(after, 1000).tags] == [1, 0]
+
+
+def test_a_tags_element_that_would_be_left_without_a_tag_is_refused():
+    body, parsed = _walk(_tag_el(_simple_el("COMMENT", "x")), _tag_el(_simple_el("GROUP", "y"), _simple_el("URL", "z")))
+    with pytest.raises(metaads._Refused, match="without a Tag"):
+        metaads._voids_in_tags(parsed)
+    _, one = _walk(_tag_el(_simple_el("COMMENT", "x")))                           # a lone Tag all of whose SimpleTags go
+    with pytest.raises(metaads._Refused, match="without a Tag"):
+        metaads._voids_in_tags(one)
+
+
+def test_a_crc32_that_a_change_would_make_stale_is_refused_and_one_nothing_changes_is_not():
+    bad, keep = _simple_el("COMMENT", "x"), _simple_el("SOURCE", "WEB-DL")
+    with pytest.raises(metaads._Refused, match="Tags element holds a CRC-32"):
+        metaads._voids_in_tags(_walk(_tag_el(bad, keep), crc=True)[1])
+    with pytest.raises(metaads._Refused, match="a Tag holds a CRC-32"):
+        metaads._voids_in_tags(_walk(_tag_el(bad, keep, crc=True))[1])
+    assert metaads._voids_in_tags(_walk(_tag_el(keep, keep, crc=True), crc=True)[1]) == ([], Counter())    # no change: fine
+    with pytest.raises(metaads._Refused, match="Tags element holds a CRC-32"):                   # a whole Tag voided changes the Tags
+        metaads._voids_in_tags(_walk(_tag_el(bad), _tag_el(keep), crc=True)[1])
+    ranges, _ = metaads._voids_in_tags(_walk(_tag_el(bad, keep), _tag_el(keep, keep, crc=True))[1])   # another Tag's CRC is not touched
+    assert len(ranges) == 1
+
+
+def _attached_tag_el(*simples, uid=True, other=()):
+    """A Tag whose Targets include a TagAttachmentUID (0x63C6), when `uid`, and `other` target elements."""
+    targets = _uint(0x68CA, 50) + (_uint(0x63C6, 77) if uid else b"") + b"".join(other)
+    return _el(TAG_ELEMENT, _el(TARGETS, targets) + b"".join(simples))
+
+
+def test_the_walk_sees_a_tag_that_targets_an_attachment_and_keeps_its_filename_and_mimetype():
+    name, mime, comment = _simple_el("FILENAME", "a.png"), _simple_el("MIMETYPE", "image/png"), _simple_el("COMMENT", "GalaxyRG")
+    body, parsed = _walk(_attached_tag_el(name, mime, comment), _attached_tag_el(_simple_el("SOURCE", "WEB"), uid=False, other=[_uint(0x63C5, 9)]),
+                         _tag_el(_simple_el("FILENAME", "b.png"), _simple_el("MIMETYPE", "image/png"), _simple_el("SOURCE", "WEB")))
+    assert [t.attachment for t in parsed.tags] == [True, False, False]
+    ranges, gone, after = _applied(body, parsed)
+    assert gone == {("COMMENT", "GalaxyRG"): 1, ("FILENAME", "b.png"): 1, ("MIMETYPE", "image/png"): 1}      # not the attachment's two
+    assert name in after and mime in after and comment not in after and _simple_el("FILENAME", "b.png") not in after
+
+
+def test_the_walk_selects_by_name_only_like_the_xml_selection_does():
+    keep = [_simple_el("ARTIST", "will.i.am"), _simple_el("PUBLISHER", "released by @someone"), _simple_el("SOURCE", "Mkvking.com"),
+            _simple_el("ARTIST", "https://example.com/x"), _simple_el("COPYRIGHT", "rip@example.com"), _simple_el("LABEL", "www.example.org")]
+    bad = [_simple_el("COMMENT", "anything at all"), _simple_el("GROUP", "HHWEB")]
+    body, parsed = _walk(_tag_el(*keep, *bad), _attached_tag_el(_simple_el("FILENAME", "cover.fr.jpg"), _simple_el("MIMETYPE", "image/jpeg")),
+                         _tag_el(_simple_el("SOURCE", "WEB")))
+    ranges, gone, after = _applied(body, parsed)
+    assert gone == {("COMMENT", "anything at all"): 1, ("GROUP", "HHWEB"): 1}
+    assert all(k in after for k in keep) and not any(b in after for b in bad) and _simple_el("FILENAME", "cover.fr.jpg") in after
+
+
+def test_a_tag_of_nothing_but_an_attachments_filename_and_mimetype_is_left_whole_whatever_they_say():
+    for filename in ("a.png", "www.torrentgalaxy.to.jpg", "BEN.THE.MEN.TORRENTS.jpg"):
+        only = _attached_tag_el(_simple_el("FILENAME", filename), _simple_el("MIMETYPE", "image/png"))
+        body, parsed = _walk(only, _tag_el(_simple_el("SOURCE", "WEB")))
+        assert _applied(body, parsed)[:2] == ([], Counter())
+
+
+def test_targets_the_walk_does_not_know_are_read_and_a_broken_one_is_refused():
+    _, parsed = _walk(_attached_tag_el(_simple_el("A", "b"), other=[_el(0x4242, b"x")]))
+    assert parsed.tags[0].attachment
+    with pytest.raises(metaads._Refused, match="Targets"):
+        metaads._read_tags(_el(TAG_ELEMENT, _el(TARGETS, b"\x63\xC6\xFF")), 0)
+
+
+def test_nested_tags_a_tag_to_void_that_holds_some_is_refused_and_a_kept_parent_loses_only_the_child():
+    holder = _simple_el("COMMENT", "x", _simple_el("SOURCE", "WEB"))
+    with pytest.raises(metaads._Refused, match="holds nested tags"):
+        metaads._voids_in_tags(_walk(_tag_el(holder, _simple_el("A", "b")))[1])
+    with pytest.raises(metaads._Refused, match="holds nested tags"):                      # also when the whole Tag would go
+        metaads._voids_in_tags(_walk(_tag_el(holder), _tag_el(_simple_el("A", "b")))[1])
+    child = _simple_el("COMMENT", "child")
+    parent = _simple_el("ORIGINAL", "x", child, _simple_el("SOURCE", "BluRay"))
+    body, parsed = _walk(_tag_el(parent, _simple_el("B", "c")))
+    ranges, gone, after = _applied(body, parsed)
+    assert [(o - 1000, n) for o, n in ranges] == [(body.index(child), len(child))] and gone == {("COMMENT", "child"): 1}
+    assert parent[:10] in after and len(after) == len(body)
+    crc_parent = _el(SIMPLE, _crc_of(_el(TAG_NAME, b"ORIGINAL") + child))                 # the parent's CRC would go stale
+    with pytest.raises(metaads._Refused, match="ORIGINAL holds a CRC-32"):
+        metaads._voids_in_tags(metaads._read_tags(_tag_el(crc_parent, _simple_el("B", "c")), 0))
+
+
+# the Tags elements of a file: in the header, after the Clusters through a SeekHead, through a second one
+
+def _found(tmp_path, data):
+    path = tmp_path / "f.mkv"
+    path.write_bytes(data)
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        return metaads._find_tags(fd, len(data))
+    finally:
+        os.close(fd)
+
+
+def _tags_at(data, tags):
+    return data.index(tags), metaads._element_at(tags[:12])[1], metaads._element_at(tags[:12])[2]
+
+
+def test_the_tags_are_found_in_the_header_and_after_the_clusters_by_either_seekhead_each_once(tmp_path):
+    early, late = _el(TAGS, _tag_el(_simple_el("A", "b"))), _el(TAGS, _tag_el(_simple_el("C", "d")))
+    assert _found(tmp_path, _mkv_seeked()) == []
+    data = _mkv_seeked(top=[early])                                                          # in the header, not indexed
+    assert _found(tmp_path, data) == [_tags_at(data, early)]
+    data = _mkv_seeked(top=[early], seeks=(INFO, TRACKS, TAGS))                              # and indexed: still one
+    assert _found(tmp_path, data) == [_tags_at(data, early)]
+    data = _mkv_seeked(tail=[late], seeks=(INFO, TRACKS, TAGS))                              # after the Clusters, by the first SeekHead
+    assert _found(tmp_path, data) == [_tags_at(data, late)] and _tags_at(data, late)[0] > data.index(b"\x1f\x43\xb6\x75")
+    data = _mkv_seeked(tail=[late], tail_seeks=(TAGS,))                                      # through a second SeekHead
+    assert _found(tmp_path, data) == [_tags_at(data, late)]
+    base = _mkv_seeked(top=[early], tail=[late], tail_seeks=(TAGS,))             # the header one is found by the walk of the header,
+    shift = base.index(late) - base.index(early)                                  # the late one is what the tail SeekHead points at
+    data = _mkv_seeked(top=[early], tail=[late], tail_seeks=(TAGS,), position_shift={TAGS: shift})
+    assert _found(tmp_path, data) == [_tags_at(data, early), _tags_at(data, late)]
+
+
+@pytest.mark.parametrize("data,why", [
+    (_mkv_seeked(tail=[_el(TAGS, _tag_el(_simple_el("A", "b")))], seeks=(INFO, TRACKS, TAGS), position_shift={TAGS: 3}),
+     "no Tags element that fits in the file"),                                               # a stale pointer
+    (_mkv_seeked(tail=[_el(TAGS, _tag_el(_simple_el("A", "b")))], seeks=(INFO, TRACKS, TAGS), position_shift={TAGS: 10**6}),
+     "no Tags element that fits in the file"),                                               # a pointer past the end
+    (_mkv_seeked(top=[b"\x12\x54\xC3\x67\xFF"]), "not laid out like a Matroska file"),        # unknown size in the header
+    (_mkv_seeked(top=[_el(CRC, b"\x00" * 4)]), "the Segment holds a CRC-32"),
+    (_el(0x1A45DFA3, _el(0x4286, b"\x01")) + b"garbage", "not laid out like a Matroska file"),
+])
+def test_tags_that_cannot_be_found_safely_are_refused(tmp_path, data, why):
+    with pytest.raises(metaads._Refused, match=why):
+        _found(tmp_path, data)
+
+
+def test_a_tags_element_over_the_bound_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(metaads, "_MAX_TAGS_BYTES", 20)
+    with pytest.raises(metaads._Refused, match="over 16 MiB"):
+        _found(tmp_path, _mkv_seeked(top=[_el(TAGS, _tag_el(_simple_el("A", "b" * 30)))]))
+
+
+def _ebml_header(*extra):
+    return _el(0x1A45DFA3, _el(0x4286, b"\x01") + b"".join(extra))
+
+
+def _with_ebml_header(data, header):
+    return header + data[len(_ebml_header()):]
+
+
+@pytest.mark.parametrize("extra,ok", [([], True), ([_uint(0x42F3, 8)], True), ([_uint(0x42F3, 4)], False), ([_uint(0x42F3, 1)], False),
+                                      ([_uint(0x42F3, 0)], False), ([_uint(0x42F3, 9)], False)])
+def test_a_void_needs_an_ebml_header_that_allows_8_byte_sizes(tmp_path, extra, ok):
+    tags = _el(TAGS, _tag_el(_simple_el("A", "b")))
+    data = _with_ebml_header(_mkv_seeked(top=[tags]), _ebml_header(*extra))
+    if ok:
+        assert len(_found(tmp_path, data)) == 1
+    else:
+        with pytest.raises(metaads._Refused, match="allows sizes of .* not 8"):
+            _found(tmp_path, data)
+
+
+def test_an_ebml_header_that_cannot_be_read_is_refused(tmp_path):
+    with pytest.raises(metaads._Refused, match="EBML header"):
+        _found(tmp_path, b"\x00" * 64)
+    with pytest.raises(metaads._Refused, match="EBML header is not well formed"):
+        _found(tmp_path, _el(0x1A45DFA3, b"\x42\xF3\xFF") + _mkv_seeked()[len(_ebml_header()):])
+
+
+def _segment_size_at(data):
+    return len(_ebml_header()) + 4
+
+
+def _with_segment_size(data, size):
+    at = _segment_size_at(data)
+    return data[:at] + (b"\x01" + b"\xff" * 7 if size is None else _vint(size, 8)) + data[at + 8:]
+
+
+def test_a_tags_element_outside_the_segment_is_refused_and_an_unknown_size_segment_runs_to_the_end_of_the_file(tmp_path):
+    late = _el(TAGS, _tag_el(_simple_el("C", "d")))
+    data = _mkv_seeked(tail=[late], seeks=(INFO, TRACKS, TAGS))
+    declared = len(data) - _segment_size_at(data) - 8
+    assert len(_found(tmp_path, _with_segment_size(data, declared))) == 1
+    for short in (1, len(late) // 2, len(late) + 5):                          # the Segment ends inside or before the Tags element
+        with pytest.raises(metaads._Refused, match="is not inside the Segment"):
+            _found(tmp_path, _with_segment_size(data, declared - short))
+    assert len(_found(tmp_path, _with_segment_size(data, None))) == 1                              # unknown size: to the end of the file
+    long = _with_segment_size(data, declared + 50)                                                  # declared past the end of the file
+    assert len(_found(tmp_path, long)) == 1
+
+
+@pytest.mark.parametrize("after,ok", [
+    (b"", True),
+    (_el(VOID, b"\x00" * 5), True), (_el(CUES, b"x" * 4), True), (_el(CHAPTERS, b"x" * 4), True), (_el(ATTACHMENTS, b"x" * 4), True),
+    (_el(SEEK_HEAD, b""), True), (_el(INFO, b"x"), True), (_el(TRACKS, b"x"), True), (_el(TAGS, _tag_el(_simple_el("E", "f"))), True),
+    (b"\x1f\x43\xb6\x75\x01\xff\xff\xff\xff\xff\xff\xff", True),                               # an unknown-size Cluster
+    (_el(CRC, b"\x00" * 4), False), (_el(TRACK_ENTRY, b"x" * 4), False), (_el(0x4242, b"x" * 4), False),
+    (b"\x00\x00\x00", False), (b"garbage!", False), (_el(CUES, b"x" * 10)[:-6], False),                # not an element / runs past the end
+    (b"\x1c\x53\xbb\x6b\x01\xff\xff\xff\xff\xff\xff\xff", False),                               # an unknown-size Cues
+])
+def test_a_tags_element_must_be_followed_by_the_end_or_a_top_level_element_that_fits(tmp_path, after, ok):
+    late = _el(TAGS, _tag_el(_simple_el("C", "d")))
+    data = _mkv_seeked(tail=[late + after], seeks=(INFO, TRACKS, TAGS))                         # (one part: `after` need not be an element)
+    if ok:
+        assert _found(tmp_path, data)[0][0] == data.index(late)
+    else:
+        with pytest.raises(metaads._Refused, match="is not followed by the end of the Segment or a top-level element"):
+            _found(tmp_path, data)
+
+
+def test_a_tags_element_in_the_header_is_followed_by_the_first_cluster_or_another_top_level_element(tmp_path):
+    early = _el(TAGS, _tag_el(_simple_el("A", "b")))
+    assert len(_found(tmp_path, _mkv_seeked(top=[early]))) == 1
+    assert len(_found(tmp_path, _mkv_seeked(top=[early, _el(VOID, b"\x00" * 9)]))) == 1
+
+
+# --- on a real file ---
+
+def _void_of(path, **kw):
+    return metaads.void_ad_tags(path, **kw)
+
+
+def _pairs_of(path):
+    return metaads._pairs(metaads._parse(_raw(path, "tags"), "Tags"))
+
+
+def _ffprobe(path):
+    run = subprocess.run(["ffprobe", "-v", "warning", "-of", "json", "-show_entries", "format_tags:stream_tags", str(path)],
+                         capture_output=True, text=True, timeout=60)
+    probed = json.loads(run.stdout)
+    def names(entries):
+        return {k.upper() for entry in entries for k in entry.get("tags", {})}
+
+    return run.returncode, re.sub(r"0x[0-9a-f]+", "0x", run.stderr), names([probed["format"]]), names(probed["streams"])
+
+
+VOIDED_IN_TINY = [("COMMENT", "GalaxyRG - Hello Bitches(:"), ("GROUP", "HHWEB"), ("FILENAME", "BEN.THE.MEN.TORRENTS.jpg"),
+                  ("MIMETYPE", "image/jpeg"), ("HANDLER_NAME", "Ups.2010.1080p.BrRip.x264.BOKUTOX.YIFY.mkv.264#trackID=1")]
+needs_ffprobe = pytest.mark.skipif(shutil.which("ffprobe") is None, reason="no ffprobe")
+
+
+@needs_tools
+def test_the_ad_tags_of_a_real_file_are_voided_in_place_and_nothing_else_is_written(tiny):
+    before_bytes, before_pairs = tiny.read_bytes(), _pairs_of(tiny)
+    before_ident, before_chapters = identify(tiny), _raw(tiny, "chapters")
+    fd = os.open(tiny, os.O_RDONLY)
+    try:
+        planned = metaads._plan_voids(fd, tiny.stat().st_size, Counter(VOIDED_IN_TINY))       # where the voids go
+    finally:
+        os.close(fd)
+
+    result = _void_of(tiny)
+
+    assert (result.status, result.detail) == ("FIXED", "voided 5 tag(s)") and result.mtime_restored and result.warnings == []
+    assert result.changes == [f"void tag {n}={metaads._q(v)} ({'track 0' if n == 'HANDLER_NAME' else 'global'})"
+                              for n, v in VOIDED_IN_TINY]
+    after_bytes = tiny.read_bytes()
+    assert len(after_bytes) == len(before_bytes) and tiny.stat().st_mtime_ns == OLD_MTIME_NS
+    changed = [i for i, (a, b) in enumerate(zip(before_bytes, after_bytes)) if a != b]
+    assert changed and all(any(o <= i < o + n for o, n in planned.ranges) for i in changed)    # only inside the voided SimpleTags
+    for offset, length in planned.ranges:
+        assert after_bytes[offset:offset + length] == metaads.void_bytes(length)
+    assert _pairs_of(tiny) == before_pairs - Counter(VOIDED_IN_TINY)
+    for kept in ("ARTIST", "TITLE", "SOURCE", "SOFTWARE", "IMDB", "CONSOLIDATED_SUBS", "NORMALIZED_AUDIO", "VIDEOAI",
+                 "_STATISTICS_TAGS", "BPS"):                               # protected, report-only, plain, TITLE, statistics
+        assert any(name == kept for name, _ in _pairs_of(tiny)), kept
+    ident = identify(tiny)
+
+    def without_handler_tag(tracks):                                  # `mkvmerge -J` lists a track's tags as `tag_*` properties
+        return [{**t, "properties": {k: v for k, v in t["properties"].items() if k != "tag_handler_name"}} for t in tracks]
+
+    assert without_handler_tag(ident["tracks"]) == without_handler_tag(before_ident["tracks"])
+    assert "tag_handler_name" in before_ident["tracks"][0]["properties"] and "tag_handler_name" not in ident["tracks"][0]["properties"]
+    assert ident["attachments"] == before_ident["attachments"] and ident["container"] == before_ident["container"]
+    assert _raw(tiny, "chapters") == before_chapters
+    # the tools read the file as before: no warning of their own, no status 1
+    assert ident["warnings"] == [] and ident["errors"] == []
+    assert subprocess.run(["mkvextract", str(tiny), "tags", "-"], capture_output=True, timeout=60).returncode == 0
+    assert subprocess.run(["mkvmerge", "-J", str(tiny)], capture_output=True, timeout=60).returncode == 0
+
+
+@needs_tools
+@needs_ffprobe
+def test_ffprobe_reads_the_voided_file_with_no_new_warning_and_without_the_voided_tags(tiny, tmp_path):
+    before_status, before_warnings, before_format, before_streams = _ffprobe(tiny)
+    assert _void_of(tiny).status == "FIXED"
+    status, warnings, format_tags, stream_tags = _ffprobe(tiny)
+    assert (status, warnings) == (before_status, before_warnings)             # the fixture's own fake PNG warns, nothing else does
+    # (an attachment's own `filename` and `mimetype` stay among the stream tags: they are not Matroska tags)
+    assert before_format - format_tags == {"COMMENT", "GROUP", "FILENAME", "MIMETYPE"} and format_tags <= before_format
+    assert before_streams - stream_tags == {"HANDLER_NAME"} and stream_tags <= before_streams
+    assert {"ARTIST", "TITLE", "IMDB"} <= format_tags and {"_STATISTICS_TAGS", "VIDEOAI"} <= stream_tags
+
+
+@needs_tools
+def test_a_second_run_has_nothing_to_do_and_writes_nothing(tiny):
+    assert _void_of(tiny).status == "FIXED"
+    snapshot = _snapshot_of(tiny)
+    again = _void_of(tiny)
+    assert (again.status, again.changes, again.warnings) == ("SKIP", [], []) and again.detail.startswith("clean")
+    assert _snapshot_of(tiny) == snapshot
+
+
+@needs_tools
+def test_a_dry_run_plans_and_writes_nothing(tiny):
+    snapshot = _snapshot_of(tiny)
+    result = _void_of(tiny, dry_run=True)
+    assert (result.status, result.detail) == ("SKIP", "dry-run: would void 5 tag(s)") and len(result.changes) == 5
+    assert _snapshot_of(tiny) == snapshot
+
+
+@needs_tools
+def test_a_refusal_right_before_the_write_writes_nothing(tiny):
+    snapshot = _snapshot_of(tiny)
+    result = _void_of(tiny, before_write=lambda: "playing")
+    assert (result.status, result.detail) == ("SKIP", "playing") and len(result.changes) == 5 and result.warnings == []
+    assert _snapshot_of(tiny) == snapshot
+    assert _void_of(tiny, before_write=lambda: None).status == "FIXED"
+
+
+@needs_tools
+def test_the_tags_of_a_hard_linked_file_are_left_alone_and_so_is_its_other_link(tiny, tmp_path):
+    other = tmp_path / "payload.mkv"
+    os.link(tiny, other)
+    snapshot = _snapshot_of(tiny)
+    for dry_run in (True, False):
+        result = _void_of(tiny, dry_run=dry_run)
+        assert result.status == "SKIP" and result.detail.startswith("hard-linked (2 links)")
+    assert _snapshot_of(tiny) == snapshot and other.read_bytes() == tiny.read_bytes()
+
+
+@needs_tools
+def test_a_link_made_after_the_plan_is_caught_before_the_write(tiny, tmp_path):
+    other = tmp_path / "payload.mkv"
+    result = _void_of(tiny, before_write=lambda: os.link(tiny, other))
+    assert result.status == "SKIP" and "left alone" in result.detail and result.warnings == []
+    assert len(_pairs_of(tiny)) == len(_pairs_of(other)) and ("GROUP", "HHWEB") in _pairs_of(tiny)
+
+
+@needs_tools
+def test_a_file_that_changes_after_the_plan_is_not_written(tiny):
+    result = _void_of(tiny, before_write=lambda: os.utime(tiny, ns=(1, 2)))      # the identity (mtime, ctime) differs
+    assert result.status == "SKIP" and result.detail == "the file changed since it was read, left alone"
+    assert ("GROUP", "HHWEB") in _pairs_of(tiny)
+
+
+@needs_tools
+def test_the_gates_of_the_opening(tmp_path, tiny):
+    mp4 = tmp_path / "a.mp4"
+    mp4.write_bytes(b"x")
+    assert (_void_of(mp4).status, _void_of(mp4).detail) == ("SKIP", "not an mkv")
+    junk = tmp_path / "b.mkv"
+    junk.write_bytes(b"not matroska")
+    result = _void_of(junk)
+    assert result.status == "SKIP" and "could not read" in result.detail and junk.read_bytes() == b"not matroska"
+    assert _void_of(tmp_path / "gone.mkv").status == "FAIL"
+    link = tmp_path / "link.mkv"
+    link.symlink_to(tiny)
+    snapshot = _snapshot_of(tiny)
+    assert _void_of(link).detail == "a symlink: left alone (name the file it points to)" and _snapshot_of(tiny) == snapshot
+    directory = tmp_path / "dir.mkv"
+    directory.mkdir()
+    assert _void_of(directory).status == "SKIP"
+
+
+def _tags_xml(*tags):
+    return ('<?xml version="1.0" encoding="UTF-8"?><Tags>' + "".join(
+        "<Tag><Targets><TargetTypeValue>50</TargetTypeValue></Targets>" + "".join(
+            f"<Simple><Name>{n}</Name><String>{v}</String></Simple>" for n, v in tag) + "</Tag>" for tag in tags) + "</Tags>")
+
+
+def _retagged(tmp_path, tiny_source, *tags):
+    path = tmp_path / "retagged.mkv"
+    path.write_bytes(tiny_source.read_bytes())
+    xml = tmp_path / "tags.xml"
+    xml.write_text(_tags_xml(*tags))
+    _tinymkv._run(["mkvpropedit", str(path), "--tags", f"global:{xml}"])
+    os.utime(path, ns=(1_500_000_000_000_000_000, OLD_MTIME_NS))
+    return path
+
+
+@needs_tools
+def test_a_tag_all_of_whose_simpletags_go_is_voided_whole_on_a_real_file(tmp_path, tiny_source):
+    path = _retagged(tmp_path, tiny_source, [("COMMENT", "GalaxyRG x"), ("GROUP", "HHWEB")],
+                     [("FILENAME", "a.jpg"), ("SOURCE", "WEB-DL")], [("ARTIST", "UnknOwN")])
+    before = len(metaads._parse(_raw(path, "tags"), "Tags").findall("Tag"))
+    result = _void_of(path)             # (the video track's HANDLER_NAME tag, which the file still has, goes too)
+    assert (result.status, result.detail) == ("FIXED", "voided 4 tag(s)"), result
+    root = metaads._parse(_raw(path, "tags"), "Tags")
+    assert len(root.findall("Tag")) == before - 1                                  # the first Tag is gone, Targets and all
+    assert {n for n, _ in _pairs_of(path)} >= {"SOURCE", "ARTIST", "VIDEOAI"} and not {"COMMENT", "GROUP", "FILENAME"} & {
+        n for n, _ in _pairs_of(path)}
+
+
+@needs_tools
+def test_a_tags_element_with_nothing_but_ads_is_left_alone_and_the_tags_are_reported(tmp_path, tiny_source):
+    path = tmp_path / "ads-only.mkv"                  # no track tags and no statistics tags: only these two Tags are there
+    (tmp_path / "tags.xml").write_text(_tags_xml([("COMMENT", "GalaxyRG x")], [("GROUP", "HHWEB")]))
+    _tinymkv._run(["mkvmerge", "-o", str(path), "--disable-track-statistics-tags", "--global-tags", str(tmp_path / "tags.xml"),
+                   "--no-global-tags", "--no-track-tags", str(tiny_source.parent / "base.mkv")])
+    snapshot = _snapshot_of(path)
+    result = _void_of(path)
+    assert result.status == "SKIP" and "without a Tag" in result.detail and _snapshot_of(path) == snapshot
+    assert [w.split(" (")[0] for w in result.warnings] == ["tag COMMENT='GalaxyRG x'", "tag GROUP='HHWEB'"]
+    assert all("left as it is, it cannot be voided" in w for w in result.warnings)
+
+
+@needs_tools
+def test_a_real_file_whose_ebml_header_allows_other_size_lengths_is_left_alone_and_the_tags_are_reported(tiny):
+    data = tiny.read_bytes()
+    assert data.count(b"\x42\xf3\x81\x08") == 1                                    # mkvmerge writes EBMLMaxSizeLength = 8
+    tiny.write_bytes(data.replace(b"\x42\xf3\x81\x08", b"\x42\xf3\x81\x04"))
+    os.utime(tiny, ns=(1_500_000_000_000_000_000, OLD_MTIME_NS))
+    snapshot = _snapshot_of(tiny)
+    result = _void_of(tiny)
+    assert result.status == "SKIP" and "allows sizes of 4 bytes, not 8" in result.detail and _snapshot_of(tiny) == snapshot
+    assert len(result.warnings) == 5 and all("cannot be voided" in w for w in result.warnings)
+
+
+@needs_tools
+def test_a_real_file_keeps_every_tag_whose_value_looks_like_an_ad_and_reports_it(tmp_path, tiny_source):
+    path = _retagged(tmp_path, tiny_source, [("ARTIST", "will.i.am"), ("COPYRIGHT", "rip@example.com"), ("PUBLISHER", "https://example.org/x"),
+                                              ("LABEL", "Mkvking.com"), ("DESCRIPTION", "www.example.com"), ("SOURCE", "WEB-DL")])
+    reported = REAL_STRIP(path).warnings
+    assert sorted(w.split(" (")[0] for w in reported if w.startswith("tag")) == sorted([
+        "tag ARTIST='will.i.am'", "tag COPYRIGHT='rip@example.com'", "tag PUBLISHER='https://example.org/x'", "tag LABEL='Mkvking.com'",
+        "tag DESCRIPTION='www.example.com'"])
+    result = _void_of(path)       # only the video track's HANDLER_NAME tag, which the file still has, goes: it is selected by name
+    assert (result.status, result.detail) == ("FIXED", "voided 1 tag(s)"), result
+    assert [c.split(" (")[0] for c in result.changes] == ["void tag HANDLER_NAME='Ups.2010.1080p.BrRip.x264.BOKUTOX.YIFY.mkv.264#trackID=1'"]
+    assert {("ARTIST", "will.i.am"), ("COPYRIGHT", "rip@example.com"), ("PUBLISHER", "https://example.org/x"),
+            ("LABEL", "Mkvking.com"), ("DESCRIPTION", "www.example.com"), ("SOURCE", "WEB-DL")} <= set(_pairs_of(path))
+    assert _void_of(path).detail.startswith("clean")
+
+
+@needs_tools
+def test_a_tags_element_with_a_crc32_is_left_alone_and_the_tags_are_reported(tmp_path):
+    path = _ffmpeg_file(tmp_path / "ffmpeg.mkv", 1, "-metadata", "comment=GalaxyRG - Hello", "-metadata:s:a:0", "handler_name=SEPH1")
+    assert TAGS in _read_header_of(path).crcs
+    snapshot = _snapshot_of(path)
+    result = _void_of(path)
+    assert result.status == "SKIP" and "holds a CRC-32" in result.detail and _snapshot_of(path) == snapshot
+    assert sorted(w.split("=")[0] for w in result.warnings) == ["tag COMMENT", "tag HANDLER_NAME"]
+
+
+@needs_tools
+def test_a_walk_that_disagrees_with_mkvextract_leaves_the_file_alone(tiny, monkeypatch):
+    snapshot = _snapshot_of(tiny)
+    monkeypatch.setattr(metaads, "_voids_in_tags", lambda parsed: ([], Counter()))      # a walk that sees nothing to void
+    result = _void_of(tiny)
+    assert result.status == "SKIP" and "disagree" in result.detail and _snapshot_of(tiny) == snapshot
+    assert len(result.warnings) == 5
+    monkeypatch.undo()
+    monkeypatch.setattr(metaads, "_voids_in_tags", lambda parsed: ([], Counter({("COMMENT", "invented"): 1})))
+    assert "disagree" in _void_of(tiny).detail and _snapshot_of(tiny) == snapshot
+
+
+@needs_tools
+def test_a_tags_element_the_index_does_not_point_to_is_not_found_and_the_file_is_left_alone(tiny, monkeypatch):
+    snapshot = _snapshot_of(tiny)
+    monkeypatch.setattr(metaads, "_find_tags", lambda fd, size: [])                        # mkvextract sees tags, the walk none
+    result = _void_of(tiny)
+    assert result.status == "SKIP" and "disagree" in result.detail and _snapshot_of(tiny) == snapshot
+
+
+@needs_tools
+@pytest.mark.parametrize("how,expected", [
+    ("a void not written", "a Tags element is not what was planned"),
+    ("a wrong byte written", "a Tags element is not what was planned"),
+    ("the size changed", "the file is"),
+    ("the tags not readable", "the tags of the file could not be read back"),
+    ("another tag gone", "the tags mkvextract shows are not the ones that were planned"),
+    ("a voidable tag left", "a tag that should be void is still there"),
+])
+def test_a_read_back_that_differs_is_a_fail_that_says_the_voids_were_written(tiny, monkeypatch, how, expected):
+    real_pwrite, real_extract, real_rule = metaads._pwrite_all, metaads._extract, metaads.tag_is_voided
+    writes, read_back = [], []
+
+    def pwrite(fd, data, offset):
+        writes.append(offset)
+        if how == "a void not written" and len(writes) == 2:
+            return
+        real_pwrite(fd, data[:-1] + b"\x01" if how == "a wrong byte written" and len(writes) == 2 else data, offset)
+        if how == "the size changed" and len(writes) == 5:
+            os.truncate(fd, os.fstat(fd).st_size + 1)
+
+    def extract(path, what):
+        raw = real_extract(path, what)
+        if "/proc/" not in str(path) or what != "tags":
+            return raw
+        if how == "the tags not readable":
+            return None
+        if how == "another tag gone":
+            return raw.replace(b"<Name>SOURCE</Name>", b"<Name>SOURCX</Name>")
+        read_back.append(True)
+        return raw
+
+    def rule(name, value, targets_attachment=False):    # after the write the rule is made to want one more tag out
+        return real_rule(name, value, targets_attachment) or (how == "a voidable tag left" and bool(read_back)
+                                                              and name.upper() == "SOURCE")
+
+    monkeypatch.setattr(metaads, "tag_is_voided", rule)
+    monkeypatch.setattr(metaads, "_pwrite_all", pwrite)
+    monkeypatch.setattr(metaads, "_extract", extract)
+    result = _void_of(tiny)
+    assert result.status == "FAIL" and expected in result.detail, result.detail
+    if how != "the size changed":
+        assert result.detail.startswith("the voids were written, but ")
+    assert tiny.stat().st_mtime_ns == OLD_MTIME_NS                          # the time is restored whatever the read-back says
+
+
+@needs_tools
+def test_a_write_that_fails_midway_is_a_fail_and_a_time_that_is_not_restored_is_a_fail(tiny, monkeypatch):
+    def broken(fd, data, offset):
+        raise OSError(5, "Input/output error")
+
+    original = tiny.read_bytes()
+    monkeypatch.setattr(metaads, "_pwrite_all", broken)                     # nothing is ever written: the original is "put back"
+    result = _void_of(tiny)
+    assert result.status == "FAIL" and result.detail.endswith("the original tag bytes were put back")
+    assert tiny.read_bytes() == original and tiny.stat().st_mtime_ns == OLD_MTIME_NS
+    monkeypatch.undo()
+    monkeypatch.setattr(metaads, "_restore_times", lambda fd, atime_ns, mtime_ns: False)
+    result = _void_of(tiny)
+    assert result.status == "FAIL" and "modification time was not restored" in result.detail and not result.mtime_restored
+    assert not [p for p in _pairs_of(tiny) if metaads.tag_is_voided(*p)]               # the voids were written
+
+
+@needs_tools
+def test_a_path_that_stops_naming_the_file_is_a_skip_before_the_first_write_and_a_fail_after_the_last(tiny, tmp_path, monkeypatch):
+    other = tmp_path / "other.mkv"
+    other.write_bytes(tiny.read_bytes())
+    real, writes, snapshot = metaads._names_the_file, [], _snapshot_of(tiny)
+    monkeypatch.setattr(metaads, "_pwrite_all", lambda fd, data, offset: writes.append(offset))
+    monkeypatch.setattr(metaads, "_names_the_file", lambda path, st: real(other, st))          # the path names another file
+    result = _void_of(tiny)
+    assert result.status == "SKIP" and "no longer names the file that was opened" in result.detail
+    assert writes == [] and _snapshot_of(tiny) == snapshot                                      # nothing was written
+    monkeypatch.undo()
+    calls = []
+    monkeypatch.setattr(metaads, "_names_the_file", lambda path, st: calls.append(1) or len(calls) == 1)   # replaced after the write
+    result = _void_of(tiny)
+    assert result.status == "FAIL" and "replaced while it was edited" in result.detail
+
+
+@needs_tools
+def test_the_final_gates_come_in_order_and_nothing_else_runs_before_the_first_write(tiny, monkeypatch):
+    order, started = [], []
+    for name, label in (("_pread_exact", "reread"), ("_names_the_file", "names"), ("_pwrite_all", "write")):
+        real = getattr(metaads, name)
+        monkeypatch.setattr(metaads, name, lambda *a, _real=real, _label=label, **k: (started and order.append(_label), _real(*a, **k))[1])
+    real_fstat = os.fstat
+    monkeypatch.setattr(metaads.os, "fstat", lambda fd: (started and order.append("fstat"), real_fstat(fd))[1])
+    assert _void_of(tiny, before_write=lambda: started.append(1)).status == "FIXED"
+    assert order[:4] == ["reread", "fstat", "names", "write"]                       # the first write follows the last gate at once
+    assert order.count("reread") >= 2 and order.index("write") == 3 and order.count("write") == 5
+
+
+@needs_tools
+def test_a_write_that_fails_halfway_puts_the_original_tag_bytes_back(tiny, monkeypatch):
+    original = tiny.read_bytes()
+    real, calls = metaads._pwrite_all, []
+
+    def fail_on_the_third(fd, data, offset):
+        calls.append(offset)
+        if len(calls) == 3:
+            raise OSError(5, "Input/output error")
+        real(fd, data, offset)
+
+    monkeypatch.setattr(metaads, "_pwrite_all", fail_on_the_third)
+    result = _void_of(tiny)
+    assert result.status == "FAIL" and result.detail.endswith("; the original tag bytes were put back"), result.detail
+    assert "Input/output error" in result.detail and "FAILED" not in result.detail
+    assert tiny.read_bytes() == original and tiny.stat().st_mtime_ns == OLD_MTIME_NS and result.mtime_restored
+
+
+@needs_tools
+def test_a_failing_fsync_is_rolled_back_too(tiny, monkeypatch):
+    original, real, calls = tiny.read_bytes(), os.fsync, []
+
+    def fsync(fd):
+        calls.append(fd)
+        if len(calls) == 1:
+            raise OSError(5, "Input/output error")
+        real(fd)
+
+    monkeypatch.setattr(metaads.os, "fsync", fsync)
+    result = _void_of(tiny)
+    assert result.status == "FAIL" and result.detail.endswith("the original tag bytes were put back") and len(calls) == 2
+    assert tiny.read_bytes() == original
+
+
+@needs_tools
+def test_a_rollback_that_does_not_restore_says_so(tiny, monkeypatch):
+    original, real, calls = tiny.read_bytes(), metaads._pwrite_all, []
+
+    def writes_one_then_fails_and_restores_nothing(fd, data, offset):
+        calls.append(offset)
+        if len(calls) == 1:
+            real(fd, data, offset)
+        elif len(calls) == 2:
+            raise OSError(5, "Input/output error")                                           # the restoring writes do nothing
+
+    monkeypatch.setattr(metaads, "_pwrite_all", writes_one_then_fails_and_restores_nothing)
+    result = _void_of(tiny)
+    assert result.status == "FAIL" and result.detail.endswith("restoring the original bytes FAILED for 1 of 1 block(s): the file may be partly edited")
+    assert tiny.read_bytes() != original and tiny.stat().st_mtime_ns == OLD_MTIME_NS                       # one void is still there
+
+
+def _blocks_file(tmp_path, lengths=(40, 30, 50)):
+    """A plain file of three 'Tags blocks' with their original bytes, and the plan that rolls them back; the file holds a
+    changed copy of each block."""
+    data = bytearray()
+    blocks = []
+    for index, length in enumerate(lengths):
+        raw = bytes([65 + index]) * length
+        blocks.append(metaads._TagsBlock(len(data) + 7, raw, raw.lower()))
+        data += b"-" * 7 + raw
+    path = tmp_path / "blocks.bin"
+    path.write_bytes(bytes(data))
+    fd = os.open(path, os.O_RDWR)
+    for block in blocks:
+        os.pwrite(fd, block.expected, block.offset)                                  # every block is "voided"
+    return path, fd, blocks, metaads._VoidPlan(blocks, [], Counter())
+
+
+def test_a_rollback_restores_every_block_even_when_one_restore_fails(tmp_path, monkeypatch):
+    path, fd, blocks, plan = _blocks_file(tmp_path)
+    real = metaads._pwrite_all
+
+    def fails_for_the_second(fd, data, offset):
+        if offset == blocks[1].offset:
+            raise OSError(5, "Input/output error")
+        real(fd, data, offset)
+
+    monkeypatch.setattr(metaads, "_pwrite_all", fails_for_the_second)
+    detail = metaads._roll_back(fd, plan, OSError(5, "Input/output error"))
+    os.close(fd)
+    assert detail.endswith("restoring the original bytes FAILED for 1 of 3 block(s): the file may be partly edited")
+    data = path.read_bytes()
+    assert data[blocks[0].offset:blocks[0].offset + 40] == blocks[0].raw and data[blocks[2].offset:blocks[2].offset + 50] == blocks[2].raw
+    assert data[blocks[1].offset:blocks[1].offset + 30] == blocks[1].expected                  # the failed one was left as it was
+
+
+def test_a_rollback_that_restores_all_says_so_and_a_failing_fsync_is_not_a_clean_restore(tmp_path, monkeypatch):
+    path, fd, blocks, plan = _blocks_file(tmp_path)
+    assert metaads._roll_back(fd, plan, OSError(5, "boom")).endswith("the original tag bytes were put back")
+    assert path.read_bytes().count(b"a") == 0 and path.read_bytes().count(b"A") == 40
+    os.pwrite(fd, blocks[0].expected, blocks[0].offset)
+
+    def no_sync(fd):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(metaads.os, "fsync", no_sync)
+    detail = metaads._roll_back(fd, plan, OSError(5, "boom"))
+    os.close(fd)
+    assert "FAILED: they read back but could not be synced" in detail and "may be partly edited" in detail
+    assert path.read_bytes()[blocks[0].offset:blocks[0].offset + 40] == blocks[0].raw             # (the bytes did come back)
+
+
+@needs_tools
+def test_the_names_edit_still_works_on_a_file_whose_tags_were_voided_first(tiny):
+    assert _void_of(tiny).status == "FIXED"
+    result = REAL_STRIP(tiny)
+    assert result.status == "FIXED", result.detail
+    assert identify(tiny)["container"]["properties"].get("title") is None and tiny.stat().st_mtime_ns == OLD_MTIME_NS
+    assert not [p for p in _pairs_of(tiny) if metaads.tag_is_voided(*p)]
+
+
+@needs_tools
+def test_a_value_with_a_line_break_and_a_nested_tag_are_handled_on_a_real_file(tmp_path, tiny_source):
+    nested = ('<?xml version="1.0" encoding="UTF-8"?><Tags><Tag><Targets><TargetTypeValue>50</TargetTypeValue></Targets>'
+              '<Simple><Name>COMMENT</Name><String>line one\nline two &amp; GalaxyRG</String></Simple>'
+              '<Simple><Name>ORIGINAL</Name><String>x</String><Simple><Name>GROUP</Name><String>HHWEB</String></Simple></Simple>'
+              '<Simple><Name>SOURCE</Name><String>WEB</String></Simple></Tag></Tags>')
+    path = tmp_path / "n.mkv"
+    path.write_bytes(tiny_source.read_bytes())
+    (tmp_path / "t.xml").write_text(nested)
+    _tinymkv._run(["mkvpropedit", str(path), "--tags", f"global:{tmp_path / 't.xml'}"])
+    result = _void_of(path)          # (and the video track's HANDLER_NAME tag, which the file still has)
+    assert result.status == "FIXED" and result.detail == "voided 3 tag(s)", result
+    assert [n for n, _ in _pairs_of(path) if n in ("COMMENT", "GROUP")] == []
+    assert ("ORIGINAL", "x") in _pairs_of(path) and ("SOURCE", "WEB") in _pairs_of(path)

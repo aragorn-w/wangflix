@@ -2,7 +2,8 @@
 
 `strip_metadata_file` and `main()` run through the real guards, per-file lock, `_strip_metadata_locked`
 and state merge, with `metaads.strip_metadata_ads` faked (what it does to a file is in
-`test_metaads.py`) and `_playback_busy` scripted. The last tests run the whole chain on a real tiny
+`test_metaads.py`; `void_ad_tags`, the second step, is faked clean unless a test says otherwise) and
+`_playback_busy` scripted. The last tests run the whole chain on a real tiny
 MKV (`tests/_tinymkv.py`) and are skipped without the Matroska tools.
 """
 
@@ -31,8 +32,14 @@ with patch("media_stack.paths.ensure_var_dirs"):   # the script creates var/ at 
 CHANGES = ["remove container title 'PSArips.com'", "remove track 0 (video) name 'KONTRAST'"]
 
 
+def _no_tags(path, *, dry_run=False, before_write=None):
+    return MetadataResult(str(path), "SKIP", "clean: no hidden tag to void")
+
+
 @pytest.fixture(autouse=True)
-def _isolate(tmp_path, monkeypatch):
+def _isolate(tmp_path, monkeypatch, request):
+    if "tiny_source" not in request.fixturenames:          # a test on a real file runs the real second step
+        monkeypatch.setattr(metaads, "void_ad_tags", _no_tags)
     monkeypatch.setattr(cs, "STATE_FILE", tmp_path / "state.json")
     monkeypatch.setattr(cs, "NEEDS_ENGLISH_STATE_FILE", tmp_path / "needs-english.json")
     monkeypatch.setattr(cs, "LOG_FILE", tmp_path / "consolidate.log")
@@ -173,6 +180,205 @@ def test_an_unexpected_error_is_a_fail_not_a_crash(tmp_path, monkeypatch):
     assert result["status"] == "FAIL" and "RuntimeError" in result["detail"]
 
 
+# --- the names and the hidden tags: two steps, one result per file ---
+
+TAG_CHANGES = ["void tag COMMENT='GalaxyRG x' (global)", "void tag HANDLER_NAME='SEPH1' (track 1)", "void tag GROUP='HHWEB' (global)"]
+
+
+class _Tags:
+    """A fake `void_ad_tags`, the second step: records its calls (path, dry_run, had a gate), may run the gate, returns `result`."""
+    def __init__(self, result=None, hook=False):
+        self.calls, self.result, self.hook = [], result, hook
+
+    def __call__(self, path, *, dry_run=False, before_write=None):
+        path = Path(path)
+        self.calls.append((path, dry_run, before_write is not None))
+        if self.hook and before_write is not None:
+            refusal = before_write()
+            if refusal:
+                return MetadataResult(str(path), "SKIP", refusal, list(TAG_CHANGES))
+        res = self.result(path, dry_run) if callable(self.result) else self.result
+        return _no_tags(path) if res is None else res
+
+
+def _voided(path, dry_run=False):
+    return MetadataResult(str(path), "FIXED", "voided 3 tag(s)", list(TAG_CHANGES))
+
+
+def _two(tmp_path, monkeypatch, names, tags, **kw):
+    monkeypatch.setattr(metaads, "void_ad_tags", tags)
+    return _run(tmp_path, monkeypatch, names, **kw)
+
+
+def test_the_names_and_the_tags_are_one_result_and_every_change_is_logged_like_the_names(tmp_path, monkeypatch):
+    tags = _Tags(_voided)
+    result, media = _two(tmp_path, monkeypatch, _Strip(_fixed), tags)
+    assert result == {"path": str(media), "status": "FIXED", "detail": "removed 2 item(s); voided 3 tag(s)"}
+    assert [(c[0], c[1], c[2]) for c in tags.calls] == [(media.resolve(), False, True)]
+    log = _log(tmp_path)
+    assert f"meta-strip: remove container title 'PSArips.com': {media}" in log
+    assert all(f"meta-strip: {change}: {media}" in log for change in TAG_CHANGES)
+    assert log.index("remove container title") < log.index(TAG_CHANGES[0])           # the names first
+    assert "meta-strip clean" not in log
+
+
+def test_the_tags_alone_can_be_the_fix_and_the_names_alone_too(tmp_path, monkeypatch):
+    result, _ = _two(tmp_path, monkeypatch, _Strip(), _Tags(_voided))
+    assert (result["status"], result["detail"]) == ("FIXED", "voided 3 tag(s)")
+    result, _ = _two(tmp_path, monkeypatch, _Strip(_fixed), _Tags())
+    assert (result["status"], result["detail"]) == ("FIXED", "removed 2 item(s)")
+
+
+def test_a_file_clean_in_both_steps_is_clean_and_says_so_once(tmp_path, monkeypatch):
+    tags = _Tags()
+    result, media = _two(tmp_path, monkeypatch, _Strip(), tags)
+    assert (result["status"], result["detail"]) == ("SKIP", "clean: no ad text in the metadata") and len(tags.calls) == 1
+    assert _log(tmp_path).count(f"meta-strip clean: {media}") == 1
+
+
+def test_a_clean_name_step_does_not_make_a_file_with_tags_to_void_clean(tmp_path, monkeypatch):
+    tags = _Tags(lambda p, dry: MetadataResult(str(p), "SKIP", "the tag block is malformed; left alone", list(TAG_CHANGES),
+                                                warnings=["tag COMMENT='GalaxyRG x' (global): left as it is, it cannot be voided: x"]))
+    result, media = _two(tmp_path, monkeypatch, _Strip(), tags)
+    assert (result["status"], result["detail"]) == ("SKIP", "the tag block is malformed; left alone")
+    log = _log(tmp_path)
+    assert "meta-strip clean" not in log and "meta-strip: WARN tag COMMENT='GalaxyRG x' (global): left as it is" in log
+    assert f"meta-strip: the tag block is malformed; left alone: {media}" in log
+
+
+def test_a_tag_step_that_leaves_the_file_alone_without_a_plan_is_logged_even_behind_a_fixed_name_edit(tmp_path, monkeypatch):
+    reason = "mkvextract could not read the tags; left alone"
+    tags = _Tags(lambda p, dry: MetadataResult(str(p), "SKIP", reason))
+    result, media = _two(tmp_path, monkeypatch, _Strip(_fixed), tags)
+    assert (result["status"], result["detail"]) == ("FIXED", "removed 2 item(s)")           # the status is still the name edit's
+    log = _log(tmp_path)
+    assert f"meta-strip: {reason}: {media}" in log and "meta-strip clean" not in log
+    result, media = _two(tmp_path, monkeypatch, _Strip(), tags)                                # behind a clean name step: once, and the result says it
+    assert (result["status"], result["detail"]) == ("SKIP", reason) and _log(tmp_path).count(f"meta-strip: {reason}: {media}") == 2
+
+
+def test_a_name_step_that_could_not_read_the_metadata_is_logged_even_when_the_tag_step_fixed_something(tmp_path, monkeypatch):
+    reason = "mkvmerge or mkvextract could not read the metadata; left alone"
+    names = _Strip(lambda p, dry: MetadataResult(str(p), "SKIP", reason))
+    result, media = _two(tmp_path, monkeypatch, names, _Tags(_voided))
+    assert (result["status"], result["detail"]) == ("FIXED", "voided 3 tag(s)")              # the status is the tag step's
+    log = _log(tmp_path)
+    assert f"meta-strip: {reason}: {media}" in log and f"meta-strip: {TAG_CHANGES[0]}: {media}" in log
+    assert log.count(f"meta-strip: {reason}: {media}") == 1 and "meta-strip clean" not in log
+    result, media = _two(tmp_path, monkeypatch, names, _Tags())                                # and when the tag step is clean too
+    assert (result["status"], result["detail"]) == ("SKIP", reason) and _log(tmp_path).count(f"meta-strip: {reason}: {media}") == 2
+
+
+def test_the_name_steps_quiet_skips_stay_quiet_whatever_the_tag_step_does(tmp_path, monkeypatch):
+    for detail in ("clean: no ad text in the metadata", "nothing to remove; 3 warning(s)"):
+        names = _Strip(lambda p, dry, d=detail: MetadataResult(str(p), "SKIP", d, warnings=["w"]))
+        _two(tmp_path, monkeypatch, names, _Tags(_voided))
+        assert f"meta-strip: {detail}" not in _log(tmp_path)
+
+
+def test_a_clean_tag_step_and_a_refused_one_are_not_logged_as_skips_and_the_name_steps_own_skips_stay_quiet(tmp_path, monkeypatch):
+    result, media = _two(tmp_path, monkeypatch, _Strip(_fixed), _Tags())
+    assert "clean: no hidden tag" not in _log(tmp_path)
+    tags = _Tags(_voided, hook=True)
+    result, media = _two(tmp_path, monkeypatch, _Strip(_fixed, hook=True), tags, busy=(False, False, True))
+    assert _log(tmp_path).count("playback active or unknown, left alone") == 1 and "Jellyfin status unknown, left alone:" not in _log(tmp_path)
+    quiet = _Strip(lambda p, dry: MetadataResult(str(p), "SKIP", "nothing to remove; 2 warning(s)", warnings=["w"]))
+    result, media = _two(tmp_path, monkeypatch, quiet, _Tags())
+    assert "nothing to remove; 2 warning(s)" not in _log(tmp_path)                       # the name step's own skip is the result line's
+
+
+def test_a_failure_of_the_name_step_stops_there_and_a_failure_of_the_tag_step_is_the_result(tmp_path, monkeypatch):
+    tags = _Tags(_voided)
+    result, media = _two(tmp_path, monkeypatch, _Strip(lambda p, d: MetadataResult(str(p), "FAIL", "verify: the tags changed")), tags)
+    assert (result["status"], result["detail"]) == ("FAIL", "verify: the tags changed") and tags.calls == []
+    tags = _Tags(lambda p, d: MetadataResult(str(p), "FAIL", "the voids were written, but a Tags element is not what was planned"))
+    result, media = _two(tmp_path, monkeypatch, _Strip(_fixed), tags)
+    assert result["status"] == "FAIL" and result["detail"].startswith("the voids were written")
+    log = _log(tmp_path)
+    assert f"meta-strip: remove container title 'PSArips.com': {media}" in log           # the first step's fix is on record
+    assert f"meta-strip: the voids were written, but a Tags element is not what was planned: {media}" in log
+
+
+def test_both_steps_are_dry_runs_and_the_plan_says_both(tmp_path, monkeypatch):
+    tags = _Tags(lambda p, dry: MetadataResult(str(p), "SKIP", "dry-run: would void 3 tag(s)", list(TAG_CHANGES)))
+    names = _Strip(lambda p, dry: MetadataResult(str(p), "SKIP", "dry-run: would remove 2 item(s)", list(CHANGES)))
+    result, media = _two(tmp_path, monkeypatch, names, tags, dry_run=True)
+    assert [c[1] for c in names.calls] == [True] and [c[1] for c in tags.calls] == [True]
+    assert (result["status"], result["detail"]) == ("SKIP", "dry-run: would remove 2 item(s); would void 3 tag(s)")
+    log = _log(tmp_path)
+    assert f"meta-strip (dry-run): remove container title 'PSArips.com': {media}" in log
+    assert f"meta-strip (dry-run): {TAG_CHANGES[1]}: {media}" in log
+
+
+def test_a_dry_run_of_the_tags_alone_says_so(tmp_path, monkeypatch):
+    tags = _Tags(lambda p, dry: MetadataResult(str(p), "SKIP", "dry-run: would void 3 tag(s)", list(TAG_CHANGES)))
+    result, _ = _two(tmp_path, monkeypatch, _Strip(), tags, dry_run=True)
+    assert (result["status"], result["detail"]) == ("SKIP", "dry-run: would void 3 tag(s)")
+
+
+def test_the_gate_of_the_tag_step_compares_with_the_file_the_name_edit_left(tmp_path, monkeypatch):
+    """The name edit puts the modification time back but not the change time: without a fresh baseline the gate of the
+    second step would call the file changed."""
+    names = _Strip(lambda p, dry: (os.chmod(p, 0o640), _fixed(p))[1], hook=True)
+    tags = _Tags(_voided, hook=True)
+    result, _ = _two(tmp_path, monkeypatch, names, tags)
+    assert (result["status"], result["detail"]) == ("FIXED", "removed 2 item(s); voided 3 tag(s)") and len(tags.calls) == 1
+
+
+def test_a_file_replaced_after_the_name_edit_is_not_given_to_the_tag_step(tmp_path, monkeypatch):
+    names = _Strip(lambda p, dry: (p.write_bytes(b"A NEW RELEASE"), _fixed(p))[1], hook=True)
+    tags = _Tags(_voided, hook=True)
+    result, media = _two(tmp_path, monkeypatch, names, tags)
+    assert (result["status"], result["detail"]) == ("FIXED", "removed 2 item(s)") and tags.calls == []
+    assert f"meta-strip: {media.name} changed while it was read; left alone" in _log(tmp_path)
+
+
+def test_the_tag_step_has_its_own_playback_gate_and_a_refused_name_step_is_the_end(tmp_path, monkeypatch):
+    tags = _Tags(_voided, hook=True)
+    result, _ = _two(tmp_path, monkeypatch, _Strip(_fixed, hook=True), tags, busy=(False, False, True))
+    assert (result["status"], result["detail"]) == ("FIXED", "removed 2 item(s)")           # the second gate was playback
+    assert _log(tmp_path).count("playback active or unknown, left alone") == 1
+    tags = _Tags(_voided, hook=True)
+    result, _ = _two(tmp_path, monkeypatch, _Strip(_fixed, hook=True), tags, busy=(False, True))
+    assert result["status"] == "SKIP" and "playback" in result["detail"] and tags.calls == []   # refused before the names
+
+
+def test_a_dry_run_whose_file_changes_during_the_tag_step_reports_no_plan(tmp_path, monkeypatch):
+    tags = _Tags(lambda p, dry: (p.write_bytes(b"A NEW RELEASE"), _voided(p))[1])
+    result, _ = _two(tmp_path, monkeypatch, _Strip(), tags, dry_run=True)
+    assert (result["status"], result["detail"]) == ("SKIP", "changed since it was selected")
+    assert "meta-strip (dry-run): void tag" not in _log(tmp_path)
+
+
+def test_the_same_reason_from_both_steps_is_said_once(tmp_path, monkeypatch):
+    linked = "hard-linked (2 links): an in-place edit would change every link; left alone"
+    names = _Strip(lambda p, dry: MetadataResult(str(p), "SKIP", linked, list(CHANGES)))
+    tags = _Tags(lambda p, dry: MetadataResult(str(p), "SKIP", linked, list(TAG_CHANGES)))
+    result, media = _two(tmp_path, monkeypatch, names, tags)
+    assert (result["status"], result["detail"]) == ("SKIP", linked)
+    assert _log(tmp_path).count(f"meta-strip: {linked}: {media}") == 1
+
+
+@pytest.mark.parametrize("steps,expected", [
+    ([("SKIP", "clean: no ad text in the metadata"), ("SKIP", "clean: no hidden tag to void")], ("SKIP", "clean: no ad text in the metadata")),
+    ([("SKIP", "nothing to remove; 2 warning(s)"), ("SKIP", "clean: no hidden tag to void")], ("SKIP", "nothing to remove; 2 warning(s)")),
+    ([("FIXED", "removed 2 item(s)"), ("FIXED", "voided 3 tag(s)")], ("FIXED", "removed 2 item(s); voided 3 tag(s)")),
+    ([("FIXED", "removed 2 item(s)"), ("SKIP", "playback active")], ("FIXED", "removed 2 item(s)")),
+    ([("SKIP", "clean: x"), ("FIXED", "voided 3 tag(s)")], ("FIXED", "voided 3 tag(s)")),
+    ([("FIXED", "removed 2 item(s)"), ("FAIL", "verify: x")], ("FAIL", "verify: x")),
+    ([("FAIL", "verify: y")], ("FAIL", "verify: y")),
+    ([("SKIP", "dry-run: would remove 2 item(s)"), ("SKIP", "dry-run: would void 3 tag(s)")],
+     ("SKIP", "dry-run: would remove 2 item(s); would void 3 tag(s)")),
+    ([("SKIP", "clean: x"), ("SKIP", "dry-run: would void 3 tag(s)")], ("SKIP", "dry-run: would void 3 tag(s)")),
+    ([("SKIP", "dry-run: would remove 2 item(s)"), ("SKIP", "clean: x")], ("SKIP", "dry-run: would remove 2 item(s)")),
+    ([("SKIP", "nothing to remove; 1 warning(s)"), ("SKIP", "dry-run: would void 3 tag(s)")],
+     ("SKIP", "nothing to remove; 1 warning(s); dry-run: would void 3 tag(s)")),
+])
+def test_the_outcome_of_a_file_from_its_steps(steps, expected):
+    results = [MetadataResult("p", status, detail) for status, detail in steps]
+    assert cs._meta_outcome(results) == expected
+
+
 # --- the state entry stays valid: an edit that passes keeps the size and the modification time ---
 
 def _entry(media, **extra):
@@ -270,12 +476,14 @@ def test_a_dry_run_on_a_real_file_lists_the_changes_and_writes_nothing(tmp_path,
 
     assert (real_file.read_bytes(), real_file.stat().st_mtime_ns, real_file.stat().st_ctime_ns) == snapshot
     log = _log(tmp_path)
-    assert "SKIP: Movie (2023).mkv | dry-run: would remove 4 item(s)" in log
+    assert "SKIP: Movie (2023).mkv | dry-run: would remove 4 item(s); would void 5 tag(s)" in log
     assert f"meta-strip (dry-run): remove container title 'PSArips.com | Napoleon.2023': {real_file}" in log
     assert "remove attachment" not in log and "WARN attachment 'mkvking.png' (image/png) left as it is" in log
-    # a hidden tag is reported, never an edit: a WARN line, and no "remove tag" line in any mode
-    assert (f"meta-strip: WARN tag COMMENT='GalaxyRG - Hello Bitches(:' (global; release-text tag): "
-            f"left as it is (tags are not edited): {real_file}") in log and "remove tag" not in log
+    # the hidden tags the rule takes are planned as voids (dry run: nothing written); the ones it leaves are a WARN line
+    assert f"meta-strip (dry-run): void tag COMMENT='GalaxyRG - Hello Bitches(:' (global): {real_file}" in log
+    assert f"meta-strip (dry-run): void tag HANDLER_NAME='Ups.2010.1080p.BrRip.x264.BOKUTOX.YIFY.mkv.264#trackID=1' (track 0): {real_file}" in log
+    assert (f"meta-strip: WARN tag ARTIST='UnknOwN' (global; release-text tag): "
+            f"left as it is (report only): {real_file}") in log and "remove tag" not in log and "WARN tag COMMENT" not in log
     assert "meta-strip: WARN chapter 2 name 'www.torrentgalaxy.to' has ad text: left as it is" in log
     assert not list(tmp_path.glob("*.tmp.mkv")) and not list(tmp_path.glob("*.xml"))
 
@@ -311,13 +519,16 @@ def test_a_real_run_cleans_the_file_and_keeps_its_time_and_its_state_entry(tmp_p
     entry = cs.load_state(cs.STATE_FILE)[str(real_file.resolve())]
     assert (entry["size"], entry["mtime"]) == cs.file_key(real_file) and entry["mtime"] == old_key[1]
     log = _log(tmp_path)
-    assert "FIXED: Movie (2023).mkv | removed 4 item(s)" in log and "WARN tag GROUP='HHWEB'" in log
+    assert "FIXED: Movie (2023).mkv | removed 4 item(s); voided 5 tag(s)" in log and "WARN tag ARTIST='UnknOwN'" in log
     assert f"meta-strip: remove track 0 (video) name 'KONTRAST': {real_file}" in log
+    assert f"meta-strip: void tag GROUP='HHWEB' (global): {real_file}" in log and "WARN tag GROUP" not in log
     ident = identify(real_file)
     assert ident["container"]["properties"].get("title") is None
     assert [a["file_name"] for a in ident["attachments"]] == ["OpenSans.ttf", "mkvking.png", "release.nfo"]    # none deleted
     # and the next run has nothing to do
-    assert cs.strip_metadata_file(str(real_file))["detail"] == "nothing to remove; 9 warning(s)"   # attachments, tags, chapter: never edited
+    assert cs.strip_metadata_file(str(real_file))["detail"] == "nothing to remove; 4 warning(s)"   # attachments, a tag, a chapter: never edited
+    assert cs.strip_metadata_file(str(real_file))["status"] == "SKIP"
+    assert not [t for t in metaads._pairs(metaads._parse(metaads._extract(real_file, "tags"), "Tags")) if metaads.tag_is_voided(*t)]
 
 
 # --- hard links ---
@@ -605,13 +816,13 @@ def test_the_nightly_job_end_to_end_cleans_new_files_only_and_leaves_them_in_the
     assert identify(new)["container"]["properties"].get("title") is None
     assert new.stat().st_mtime_ns == new_mtime and old.read_bytes() == old_before
     assert identify(old)["container"]["properties"]["title"]
-    assert "FIXED: New (2024).mkv | removed 4 item(s)" in _log(tmp_path)
+    assert "FIXED: New (2024).mkv | removed 4 item(s); voided 5 tag(s)" in _log(tmp_path)
     assert cs.load_state(cs.STATE_FILE)[str(new.resolve())]["size"] == new.stat().st_size
 
     # tomorrow night: still inside the window (the edit kept its mtime), already clean, nothing to do
     assert _recent(root, 3) == [new]
     monkeypatch.setattr(sys, "argv", ["consolidate-subs.py", "--strip-metadata-recent", str(root)])
-    assert cs.main() == 0 and "SKIP: New (2024).mkv | nothing to remove; 9 warning(s)" in _log(tmp_path)
+    assert cs.main() == 0 and "SKIP: New (2024).mkv | nothing to remove; 4 warning(s)" in _log(tmp_path)
 
 
 @needs_tools
@@ -993,7 +1204,7 @@ def test_a_real_sigterm_during_the_edit_does_not_end_the_cli_before_the_file_is_
     assert "SIGTERM is the default: True" in output, output
     assert proc.returncode == -signal.SIGTERM, (proc.returncode, output)          # it did die of the signal, by the default
     log = (tmp_path / "consolidate.log").read_text()
-    assert "FIXED: Movie (2023).mkv | removed 4 item(s)" in log, log             # ... after the result line was logged
+    assert "FIXED: Movie (2023).mkv | removed 4 item(s); voided 5 tag(s)" in log, log   # ... after the result line was logged
     assert log.index("meta-strip: remove container title") < log.index("FIXED: Movie (2023).mkv")
     assert editor.exit_status() in (0, 1)                                         # the editor was not killed
     # THE ORDER: the reads before the edit, the editor, then the whole read-back, and only then the result line
@@ -1017,7 +1228,9 @@ def test_a_real_sigterm_during_the_edit_does_not_end_the_cli_before_the_file_is_
     assert ident["container"]["properties"].get("title") is None
     assert {t["id"]: t["properties"].get("track_name") for t in ident["tracks"]} == {0: None, 1: None, 2: "English (SDH)", 3: None}
     assert real_file.stat().st_size == before["size"] and real_file.stat().st_mtime_ns == before["mtime"]
-    assert metaads._extract(real_file, "tags") == before["tags"] and metaads._extract(real_file, "chapters") == before["chapters"]
+    assert metaads._extract(real_file, "chapters") == before["chapters"]
+    assert metaads._extract(real_file, "tags") != before["tags"]                    # the second step ran under the same hold ...
+    assert metaads.void_ad_tags(real_file, dry_run=True).detail.startswith("clean")       # ... and finished
     assert metaads.strip_metadata_ads(real_file, dry_run=True).detail.startswith("nothing to remove")   # nothing left to do
 
 

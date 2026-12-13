@@ -9,9 +9,10 @@ Exit codes: 0 ok/skip, 1 hard fail.
 
 --strip-ads removes third-party ad/credit text (media_stack/subads.py) from the subtitles of
 files that were already processed, remuxing only the tracks that change.
---strip-metadata removes it from the headers of MKV files (container title and track names;
-media_stack/metaads.py) in place with mkvpropedit, one file at a time, only while Jellyfin is idle.
-Attachments, tags and chapters are never edited, only reported. --strip-metadata-recent does the
+--strip-metadata removes it from the headers of MKV files (container title and track names, with
+mkvpropedit; hidden tags such as COMMENT or HANDLER_NAME, overwritten with same-size EBML Voids;
+media_stack/metaads.py) in place, one file at a time, only while Jellyfin is idle.
+Attachments and chapters are never edited, only reported. --strip-metadata-recent does the
 same for every .mkv under DIR (default: the configured media root) modified in the last N days (the
 nightly job for new imports).
 """
@@ -2657,10 +2658,10 @@ def strip_ads_file(path_str: str, dry_run: bool = False) -> dict:
                 "detail": f"unhandled: {type(e).__name__}: {str(e)[:120]}"}
 
 
-# --strip-metadata: ad/credit text in an MKV's own header (container title and track names), removed in
-# place by media_stack/metaads.py; attachments, hidden tags and chapter names with such text are only
-# reported. The pipeline's own passes do not run it: new imports are cleaned by the
-# nightly `--strip-metadata-recent`.
+# --strip-metadata: ad/credit text in an MKV's own header (container title and track names, then the hidden
+# tags the rule of metaads.void_ad_tags selects, voided in place), removed by media_stack/metaads.py;
+# attachments, chapter names and the other tags with such text are only reported. The pipeline's own passes
+# do not run it: new imports are cleaned by the nightly `--strip-metadata-recent`.
 
 def _log_meta_changes(res: "metaads.MetadataResult", path: Path, dry_run: bool = False) -> None:
     """One `meta-strip:` line per change of a result."""
@@ -2671,10 +2672,46 @@ def _log_meta_changes(res: "metaads.MetadataResult", path: Path, dry_run: bool =
 
 def _log_meta_warnings(res: "metaads.MetadataResult", path: Path) -> None:
     """One `meta-strip: WARN` line per thing left as it is: a name kept for its role, a name with unknown words
-    and no ad signal, a name held back by a TITLE tag, a non-font attachment, a hidden tag or a chapter name
-    with ad text (attachments, tags and chapters are never edited)."""
+    and no ad signal, a name held back by a TITLE tag, a non-font attachment, a hidden tag that is only
+    reported or could not be voided, a chapter name with ad text."""
     for warning in res.warnings:
         log(f"meta-strip: WARN {warning}: {path}")
+
+
+def _log_meta_step(res: "metaads.MetadataResult", path: Path, refused: list[str], said: set[str]) -> None:
+    """The log lines of one step (the names, then the tags): its warnings, then its changes (a FIXED result, or a dry
+    run's plan), its failure, or why it left the file alone, even with no plan (a read failure of one step must not hide
+    behind a FIXED other one), unless the final gate refused it (that logged itself), the file was clean or had nothing to
+    remove, or the other step gave the same reason (such as hard links): `said`."""
+    _log_meta_warnings(res, path)
+    if res.status == "FAIL":
+        log(f"meta-strip: {res.detail}: {path}")
+    elif res.status == "FIXED":
+        _log_meta_changes(res, path)
+    elif res.detail.startswith("dry-run") and res.changes:
+        _log_meta_changes(res, path, dry_run=True)
+    elif not refused and not res.detail.startswith(("clean", "nothing to remove")) and res.detail not in said:
+        said.add(res.detail)                                                    # left alone by the tool itself
+        log(f"meta-strip: {res.detail}: {path}")
+
+
+def _meta_outcome(steps: list["metaads.MetadataResult"]) -> tuple[str, str]:
+    """The ONE `(status, detail)` of a file from its steps: FAIL if any failed (its detail), else FIXED if any fixed
+    something (the details of those, "removed 2 item(s); voided 3 tag(s)"), else SKIP: the first step's detail when every
+    step was clean ("clean: no ad text in the metadata"), else the details of those that were not."""
+    for res in steps:
+        if res.status == "FAIL":
+            return "FAIL", res.detail
+    fixed = [res.detail for res in steps if res.status == "FIXED"]
+    if fixed:
+        return "FIXED", "; ".join(fixed)
+    parts: list[str] = []
+    for res in steps:
+        if res.detail.startswith("clean"):
+            continue
+        if res.detail not in parts:
+            parts.append(res.detail.removeprefix("dry-run: ") if parts and parts[-1].startswith("dry-run") else res.detail)
+    return "SKIP", "; ".join(parts) or steps[0].detail
 
 
 Selection = tuple[int, int, int, int, int]       # device, inode, size, modification time (ns), change time (ns)
@@ -2740,26 +2777,40 @@ def _strip_metadata_locked(path: Path, path_str: str, dry_run: bool = False,
             return "the file changed, left alone"
         return None
 
+    def dry_run_moved() -> bool:
+        if dry_run and _changed_since_selected(path, baseline):
+            # A real run asks this in `write_refusal`, right before the edit. A dry run has no edit, so it asks right
+            # before it REPORTS: what it planned and logged would describe a file that is no longer the one selected.
+            log(f"meta-strip: {path.name} changed while it was read; left alone")
+            return True
+        return False
+
     res = metaads.strip_metadata_ads(path, dry_run=dry_run, before_write=write_refusal)
-    if dry_run and _changed_since_selected(path, baseline):
-        # A real run asks this in `write_refusal`, right before the edit. A dry run has no edit, so it asks right
-        # before it REPORTS: what it planned and logged would describe a file that is no longer the one selected.
-        log(f"meta-strip: {path.name} changed while it was read; left alone")
+    if dry_run_moved():
         return result("SKIP", "changed since it was selected")
-    _log_meta_warnings(res, path)
-    if res.status == "FAIL":
-        log(f"meta-strip: {res.detail}: {path}")
-        return result("FAIL", res.detail)
-    if res.status == "FIXED":
-        _log_meta_changes(res, path)
-        return result("FIXED", res.detail)
-    if res.detail.startswith("dry-run") and res.changes:
-        _log_meta_changes(res, path, dry_run=True)
-    elif not res.changes and res.detail.startswith("clean"):
+    said: set[str] = set()
+    _log_meta_step(res, path, refused, said)
+    steps = [res]
+    if res.status != "FAIL" and not refused:
+        if res.status == "FIXED":
+            # The edit put the modification time back but not the change time: the gate of the next step compares with
+            # what the file is now, and only if it is the same file in every other way.
+            try:
+                now = _selection_identity(os.lstat(path))
+            except OSError:
+                now = None
+            if now is None or now[:4] != baseline[:4]:
+                log(f"meta-strip: {path.name} changed while it was read; left alone")
+                return result("FIXED", res.detail)
+            baseline = now
+        tags = metaads.void_ad_tags(path, dry_run=dry_run, before_write=write_refusal)
+        if dry_run_moved():
+            return result("SKIP", "changed since it was selected")
+        _log_meta_step(tags, path, refused, said)
+        steps.append(tags)
+    if all(r.detail.startswith("clean") and not r.changes for r in steps):
         log(f"meta-strip clean: {path}")
-    elif res.changes and not refused:       # left alone by the tool itself (hard links, changed since read)
-        log(f"meta-strip: {res.detail}: {path}")
-    return result("SKIP", res.detail)
+    return result(*_meta_outcome(steps))
 
 
 def strip_metadata_file(path_str: str, dry_run: bool = False) -> dict:
@@ -2851,13 +2902,14 @@ def main():
                     help="remove ad/credit text from the subtitles of already-processed files, "
                          "one at a time, only while Jellyfin is idle")
     ap.add_argument("--strip-metadata", nargs="+", metavar="FILE",
-                    help="remove ad/credit text from the container title and track names of MKV files, "
-                         "in place, one at a time, only while Jellyfin is idle (attachments, tags and "
-                         "chapter names are only reported)")
+                    help="remove ad/credit text from the container title and track names of MKV files and "
+                         "void the release-group hidden tags (COMMENT, GROUP, HANDLER_NAME, ...: selected by "
+                         "name, overwritten in place, same size), one at a time, only while Jellyfin is idle "
+                         "(attachments, chapter names and the other tags are only reported)")
     ap.add_argument("--strip-metadata-recent", nargs="?", const=str(MEDIA_ROOT), metavar="DIR",
                     help="--strip-metadata for every .mkv under DIR (default: the configured media root, "
-                         "MEDIA_ROOT) modified in the last --days days (the nightly job for new imports); "
-                         "symlinks are skipped")
+                         "MEDIA_ROOT) modified in the last --days days (the nightly job for new imports; "
+                         "release-group hidden tags are voided in place too); symlinks are skipped")
     ap.add_argument("--days", type=int, metavar="N",
                     help="with --strip-metadata-recent: the window in days (default 3)")
     ap.add_argument("--sweep-only", metavar="DIR",

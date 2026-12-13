@@ -2,12 +2,14 @@
 
     plan_metadata_cleanup(identified, tags, chapters) -> MetadataPlan     (pure)
     strip_metadata_ads(path, dry_run=False, before_write=None) -> MetadataResult
+    void_ad_tags(path, dry_run=False, before_write=None) -> MetadataResult
 
 Release groups and indexers write their names into the container title and the track names of the
 files they release, and into image attachments, hidden tags and chapter names. Jellyfin shows the title
-and the names; the rest is only REPORTED, never edited. Subtitle text is `subads.py`'s job. The "ad
-signal" of a tag value or a chapter name is `subads`'s URL, e-mail and named-site patterns plus `@handle`; that of a
-track NAME is narrower (below).
+and the names (and an audio track's `HANDLER_NAME` tag when the track has no name); hidden tags the rule below
+selects are VOIDED in place by `void_ad_tags`; attachments, chapter names and the other tags are only REPORTED.
+Subtitle text is `subads.py`'s job. The "ad signal" of a tag value or a chapter name is `subads`'s URL, e-mail and
+named-site patterns plus `@handle`; that of a track NAME is narrower (below).
 
 What is edited (`plan_metadata_cleanup`), and nothing else:
   container title    always deleted (Jellyfin names an item from its metadata providers)
@@ -43,13 +45,35 @@ fast scan sees (and a file with a second, unindexed Tags element shows no more) 
 classifier parity of a name holds for both.
 
 What is only reported, as a WARN: an attachment that is not a font (a cover image; fonts are kept
-silently, ASS needs them), a hidden tag whose value has an ad signal or whose name is one release groups
-use (`RELEASE_TEXT_TAGS`: COMMENT, GROUP, HANDLER_NAME but not an MP4 muxer's stock `SoundHandler`, an
-orphan FILENAME/MIMETYPE, ...), a chapter name with an ad signal, a name kept for its role, a name with
-unknown words, or one held back by a TITLE tag. ATTACHMENTS, TAGS AND CHAPTERS ARE NEVER WRITTEN: no `--delete-attachment`, no `--tags`,
-no `--chapters`. Rewriting the tag block is what made earlier versions unsafe (target order, labels,
-defaults, what ffmpeg lets win); deleting an attachment can leave a tag pointing at a UID that is not
-there, and what a size-changing edit did to the media was the hardest thing to prove.
+silently, ASS needs them), a hidden tag the void rule below leaves (an `ARTIST`, `COPYRIGHT`, `PUBLISHER` or
+`LABEL` tag, or any tag not voided by name whose value has an ad signal, a tag that could not be voided), a chapter name with an ad signal, a name
+kept for its role, a name with unknown words, or one held back by a TITLE tag. ATTACHMENTS AND CHAPTERS ARE NEVER
+WRITTEN: no `--delete-attachment`, no `--chapters`, and `strip_metadata_ads` never writes a tag (no `--tags`).
+Rewriting the tag block is what made earlier versions unsafe (target order, labels, defaults, what ffmpeg lets win);
+deleting an attachment can leave a tag pointing at a UID that is not there, and what a size-changing edit did to the
+media was the hardest thing to prove.
+
+HIDDEN TAGS ARE VOIDED, NEVER REWRITTEN. `void_ad_tags` overwrites each offending `SimpleTag` element with an EBML Void
+of the very same total length (`void_bytes`): the size never changes, no editor runs (`mkvpropedit --tags` re-serialises
+and reorders the whole block, and is the relocation bug below) and nothing outside those byte ranges is written. The rule
+(`tag_is_voided`, pure) never takes a protected tag (the pipeline's markers, mkvmerge's statistics, IMDB/TMDB/TVDB ids), a
+blank value or a `TITLE` (ffmpeg shows it as the track or file title, and the name logic reads it); it takes a tag BY NAME
+only, never by what its value says: a name of `VOIDED_TAGS` (COMMENT, GROUP, ENCODED_BY, URL, WWW, PURCHASE_*, and
+FILENAME/MIMETYPE unless the Tag targets an attachment: then they describe it) and a `HANDLER_NAME` that is not an MP4
+muxer's stock one. Every other tag with an ad signal in its value (`ARTIST`, `COPYRIGHT`, `PUBLISHER`, `LABEL`,
+`DESCRIPTION`, ... : a Creative Commons link in a COPYRIGHT is legitimate) is only reported. The Tags elements are found in the header and through the SeekHeads
+(mkvmerge writes them after the Clusters) and walked as EBML (`_read_tags`); a `Tag` whose every `SimpleTag` goes is
+voided whole. The file is left alone (SKIP with the reason, the tags reported) when a Tags element is malformed, of unknown
+size, over 16 MiB, not where the index says, outside the Segment or not followed by the end of the Segment or a top-level
+element; when the EBML header allows size fields other than 8 bytes (a Void is written with one); when a tag to void holds
+nested tags; when a CRC-32 (never recomputed) sits in the Segment or in a Tags, `Tag` or `SimpleTag` that would change; when
+a Tags element would be left without a `Tag`; and when the (name, value) pairs the walk selects differ from those
+`mkvextract tags` shows the rule selecting (the walk then does not see what the tools see). The write follows
+`_edit_open_file`: `before_write`, one `O_RDWR` open, then the final gates (the Tags bytes compared with the plan, link count
+and identity, the path still naming the descriptor) and at once the writes, all under `hold_termination`. A write or fsync
+that fails puts the original Tags bytes back (no journal) and says whether that worked. Then the times are restored and the
+result read back through the descriptor (the size, every Tags element byte for byte as planned, `mkvextract` showing the tags
+minus the voided ones and nothing the rule would void). A read-back that differs is a FAIL that says the write was applied.
 
 `strip_metadata_ads` applies the plan in place with ONE `mkvpropedit` call (`--edit info --delete
 title`, `--edit track:=UID --delete name` or `--set name=`: header edits, no stream is rewritten) and
@@ -519,9 +543,9 @@ def is_font(content_type: str, file_name: str) -> bool:
     return any(word in mime for word in _FONT_TYPE_WORDS) or file_name.strip().lower().endswith(_FONT_SUFFIXES)
 
 
-# --- tags and chapters: read, judged for the report, never written ---
+# --- tags and chapters: read, then reported or (`void_ad_tags`, tags only) voided ---
 
-# Tags where release groups and muxers put their names. Reported whatever they say, never edited.
+# Tags where release groups and muxers put their names. Reported whatever they say unless `tag_is_voided` takes them.
 # Plain descriptions (TITLE, DESCRIPTION, GENRE, ...) are reported only when their value carries an ad.
 RELEASE_TEXT_TAGS = frozenset("""
     COMMENT ARTIST COPYRIGHT PRODUCTION_COPYRIGHT GROUP ENCODED_BY PUBLISHER LABEL URL WWW
@@ -554,6 +578,45 @@ def _tag_value(simple: ET.Element) -> str:
     return simple.findtext("String") or ""
 
 
+# The tags `void_ad_tags` voids whatever their value says: where release groups and indexers put their names. A subset of
+# `RELEASE_TEXT_TAGS`: ARTIST, COPYRIGHT, PRODUCTION_COPYRIGHT, PUBLISHER and LABEL can hold a real studio credit, and
+# HANDLER_NAME is judged by its value (`_is_generic`).
+VOIDED_TAGS = frozenset("""
+    COMMENT GROUP ENCODED_BY URL WWW PURCHASE_ITEM PURCHASE_INFO PURCHASE_OWNER FILENAME MIMETYPE
+""".split())
+
+
+# FILENAME and MIMETYPE are an attachment's own metadata when the Tag they sit in targets an attachment: not voided by name.
+_ATTACHMENT_TAGS = frozenset({"FILENAME", "MIMETYPE"})
+
+
+def tag_is_voided(name: str, value: str, targets_attachment: bool = False) -> bool:
+    """Does `void_ad_tags` void the hidden tag `name` = `value`, which sits in a Tag whose Targets do (`targets_attachment`)
+    or do not include an AttachmentUID? Pure; `_tag_warnings`, the XML selection, the walk of the file and the read-back
+    all use it. By NAME only, never by what the value says (a Creative Commons link in a COPYRIGHT is legitimate): a name of
+    `VOIDED_TAGS` (a FILENAME or MIMETYPE only when the Tag targets no attachment: otherwise it describes one), or a
+    `HANDLER_NAME` that is not an MP4 muxer's stock one. Never a protected tag (marker, statistics, provider id), a blank
+    value or a `TITLE` (ffmpeg shows it as the track or file title, and the name logic reads it). Any other tag with an
+    ad signal in its value is only reported (`_tag_warnings`)."""
+    name = name.strip().upper()
+    if _is_protected(name) or not value.strip() or name == "TITLE":
+        return False
+    return (name in VOIDED_TAGS and not (targets_attachment and name in _ATTACHMENT_TAGS)) or (
+        name == "HANDLER_NAME" and not _is_generic(name, value))
+
+
+def _targets_attachment(tag: ET.Element) -> bool:
+    """Do the `<Targets>` of this `<Tag>` (from `mkvextract tags`) include an AttachmentUID, whatever its value?"""
+    targets = tag.find("Targets")
+    return targets is not None and targets.find("AttachmentUID") is not None
+
+
+def _xml_voids(root: ET.Element) -> list[tuple[ET.Element, ET.Element]]:
+    """`(<Tag>, <Simple>)` of every tag (nested ones too) of the `<Tags>` that `mkvextract` printed that the rule voids."""
+    return [(tag, simple) for tag in root.findall("Tag") for simple in tag.iter("Simple")
+            if tag_is_voided(_tag_name(simple), _tag_value(simple), _targets_attachment(tag))]
+
+
 def _scope(tag: ET.Element, track_ids: dict[int, int]) -> str:
     """Where a `<Tag>` applies, for the log: "global", "track 2", "attachment", ..."""
     targets = tag.find("Targets")
@@ -573,14 +636,14 @@ def _scope(tag: ET.Element, track_ids: dict[int, int]) -> str:
 
 def _tag_warnings(tags: Sequence[ET.Element], track_ids: dict[int, int]) -> list[str]:
     """One line per hidden tag that carries ad text or is free text (never a marker, a statistics
-    tag or an id): reported, not edited."""
+    tag or an id) and that `void_ad_tags` does not void: reported only."""
     out = []
     for tag in tags:
         scope = _scope(tag, track_ids)
         for simple in tag.iter("Simple"):
             name = _tag_name(simple)
             value = _tag_value(simple)
-            if _is_protected(name) or not value.strip():
+            if _is_protected(name) or not value.strip() or tag_is_voided(name, value, _targets_attachment(tag)):
                 continue
             if has_ad_signal(value):
                 why = "ad text in the value"
@@ -589,7 +652,7 @@ def _tag_warnings(tags: Sequence[ET.Element], track_ids: dict[int, int]) -> list
             else:
                 continue
             out.append(f"tag {(simple.findtext('Name') or '').strip()}={_q(value)} ({scope}; {why}): "
-                       "left as it is (tags are not edited)")
+                       "left as it is (report only)")
     return out
 
 
@@ -737,8 +800,8 @@ class MetadataPlan:
 
     def warnings(self) -> list[str]:
         """Everything that was left as it is and the reader should know: names kept for their role,
-        names held back by a TITLE tag, attachments that are not fonts, hidden tags and chapter names
-        with ad text."""
+        names held back by a TITLE tag, attachments that are not fonts, hidden tags `void_ad_tags` does
+        not void, and chapter names with ad text."""
         return ([f"kept track {k.track_id} ({k.kind}) name {_q(k.name)} for its role ({', '.join(k.roles)}): "
                  "the pipeline reads it from the name" for k in self.kept_names]
                 + [f"kept track {u.track_id} ({u.kind}) name {_q(u.name)}: unknown words, no ad signal"
@@ -1774,9 +1837,9 @@ def strip_metadata_ads(path: Path, *, dry_run: bool = False,
     place, with one `mkvpropedit` call, then verify it with a fresh read, all through the file's descriptor:
     the raw EBML header as planned (`_verify_header`; before the edit it must hold only elements that the
     editor is known to preserve, else SKIP), every attachment's content, the tags and the chapters
-    as they were, and the media intact (`_media_before`: the same size and tail bytes). Hidden tags and
-    chapter names with ad text are only reported. The caller holds the file's lock. A path that is a symlink is SKIPped.
-    Never raises on a tool failure.
+    as they were, and the media intact (`_media_before`: the same size and tail bytes). It never writes a
+    tag (`void_ad_tags` does); the tags that one leaves and chapter names with ad text are only reported.
+    The caller holds the file's lock. A path that is a symlink is SKIPped. Never raises on a tool failure.
 
     The order is: read and plan; record the media, the header and the attachment contents; THEN the final
     gates, immediately before the edit: `before_write`, if given (the caller's playback and identity check; a string it returns
@@ -1900,3 +1963,477 @@ def _edit_open_file(path: Path, fd: int, st: os.stat_result, before: _Snapshot, 
         return result("FAIL", f"the edit was applied ({len(plan.describe())} item(s)), but the modification time "
                               "was not restored: the file looks new to everything that keys on it")
     return result("FIXED", f"removed {len(plan.describe())} item(s)")
+
+
+# --- voiding hidden tags in place ---
+
+_TAG, _TARGETS, _SIMPLE_TAG = 0x7373, 0x63C0, 0x67C8
+_TAG_NAME, _TAG_STRING, _TAG_ATTACHMENT_UID = 0x45A3, 0x4487, 0x63C6
+_TAGS_CHILDREN = frozenset({_TAG, _VOID, _CRC32})
+_TAG_CHILDREN = frozenset({_TARGETS, _SIMPLE_TAG, _VOID, _CRC32})
+# TagName, TagLanguage, TagLanguageIETF, TagDefault, TagDefaultBogus, TagString, TagBinary, a nested SimpleTag
+_SIMPLE_CHILDREN = frozenset({_TAG_NAME, 0x447A, 0x447B, 0x4484, 0x44B4, _TAG_STRING, 0x4485, _SIMPLE_TAG, _VOID, _CRC32})
+_TAGS_ID_BYTES, _SEEK_HEAD_ID_BYTES = _TAGS.to_bytes(4, "big"), _SEEK_HEAD.to_bytes(4, "big")
+_MAX_TAGS_BYTES = 16 * 1024 * 1024
+_MAX_SEEK_HEAD_BYTES = 1024 * 1024
+_MAX_TAGS_ELEMENTS = 16
+_MAX_NESTING = 8
+
+
+def void_bytes(length: int) -> bytes:
+    """An EBML Void element (ID 0xEC) of exactly `length` bytes, header included: an 8-byte size field for 9 bytes or
+    more, a one-byte one for 2 to 8. Its payload is zeros, so that none of what it replaces survives."""
+    if length >= 9:
+        return b"\xEC\x01" + (length - 9).to_bytes(7, "big") + bytes(length - 9)
+    if length >= 2:
+        return bytes([0xEC, 0x80 | (length - 2)]) + bytes(length - 2)
+    raise ValueError(f"no Void is {length} byte(s) long")
+
+
+class _Refused(Exception):
+    """The tag block is not something the walk is sure of: the file is left alone, nothing is written."""
+
+
+@dataclass
+class _SimpleTag:
+    offset: int                 # absolute offset of the element's ID
+    length: int                 # the whole element, header included
+    name: str                   # TagName, stripped and upper-cased as `_tag_name` does
+    value: str                  # TagString, "" for none
+    nested: list[_SimpleTag]
+    crc: bool
+
+
+@dataclass
+class _TagElement:
+    offset: int
+    length: int
+    simples: list[_SimpleTag]
+    crc: bool
+    attachment: bool            # its Targets include a TagAttachmentUID (0x63C6)
+
+
+@dataclass
+class _TagsElement:
+    tags: list[_TagElement]
+    crc: bool
+
+
+def _each_child(body: bytes, base: int, allowed: frozenset[int] | None, what: str) -> Iterator[tuple[int, int, int, bytes]]:
+    """`(id, absolute offset, header length, payload)` of each child of an EBML master's `body` (which starts at the
+    absolute offset `base`). An element that is not well formed, has an unknown size, runs past its parent or is not one of
+    `allowed` (None: any) raises `_Refused`."""
+    pos = 0
+    while pos < len(body):
+        element = _element_at(body[pos:pos + 12])
+        if element is None:
+            raise _Refused(f"{what} is not well-formed EBML")
+        element_id, header, size = element
+        if size is None or pos + header + size > len(body):
+            raise _Refused(f"an element of {what} has an unknown size or runs past its parent")
+        if allowed is not None and element_id not in allowed:
+            raise _Refused(f"{what} holds an element the walk does not know (0x{element_id:X})")
+        yield element_id, base + pos, header, body[pos + header:pos + header + size]
+        pos += header + size
+
+
+def _text(data: bytes) -> str:
+    """An EBML string or UTF-8 string: up to the first zero byte (padding), undecodable bytes replaced."""
+    return data.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+
+
+def _read_simple(payload: bytes, offset: int, header: int, depth: int = 0) -> _SimpleTag:
+    if depth > _MAX_NESTING:
+        raise _Refused("SimpleTags are nested too deep")
+    name: str | None = None
+    value: str | None = None
+    nested: list[_SimpleTag] = []
+    crc = False
+    for element_id, child_offset, child_header, data in _each_child(payload, offset + header, _SIMPLE_CHILDREN, "a SimpleTag"):
+        if element_id == _TAG_NAME and name is None:
+            name = _text(data)
+        elif element_id == _TAG_STRING and value is None:
+            value = _text(data)
+        elif element_id == _SIMPLE_TAG:
+            nested.append(_read_simple(data, child_offset, child_header, depth + 1))
+        elif element_id == _CRC32:
+            crc = True
+    return _SimpleTag(offset, header + len(payload), (name or "").strip().upper(), value or "", nested, crc)
+
+
+def _read_tags(body: bytes, base: int) -> _TagsElement:
+    """The tags of the body of a Tags element that starts (its first child) at the absolute offset `base`:
+    Tag, Void and CRC-32 children; in a Tag, Targets, SimpleTag, Void and CRC-32; in a SimpleTag its own children
+    (`_SIMPLE_CHILDREN`). Raises `_Refused` for anything else."""
+    tags: list[_TagElement] = []
+    crc = False
+    for element_id, offset, header, payload in _each_child(body, base, _TAGS_CHILDREN, "a Tags element"):
+        if element_id == _CRC32:
+            crc = True
+        elif element_id == _TAG:
+            simples, tag_crc, attachment = [], False, False
+            for child_id, child_offset, child_header, data in _each_child(payload, offset + header, _TAG_CHILDREN, "a Tag"):
+                if child_id == _SIMPLE_TAG:
+                    simples.append(_read_simple(data, child_offset, child_header))
+                elif child_id == _CRC32:
+                    tag_crc = True
+                elif child_id == _TARGETS:
+                    attachment = any(target_id == _TAG_ATTACHMENT_UID
+                                     for target_id, _, _, _ in _each_child(data, child_offset + child_header, None, "Targets"))
+            tags.append(_TagElement(offset, header + len(payload), simples, tag_crc, attachment))
+    return _TagsElement(tags, crc)
+
+
+def _voids_in_simples(simples: list[_SimpleTag], attachment: bool) -> tuple[list[tuple[int, int]], Counter]:
+    """The byte ranges `(offset, length)` of the SimpleTags (any depth) of a Tag (that targets an attachment, or not) the rule
+    voids and their `(name, value)`s. A tag to void that holds nested tags, and a changed SimpleTag with a CRC-32, raise
+    `_Refused`."""
+    ranges: list[tuple[int, int]] = []
+    gone: Counter = Counter()
+    for simple in simples:
+        if tag_is_voided(simple.name, simple.value, attachment):
+            if simple.nested:
+                raise _Refused(f"the tag {simple.name} to void holds nested tags")
+            ranges.append((simple.offset, simple.length))
+            gone[(simple.name, simple.value)] += 1
+        elif simple.nested:
+            inner, inner_gone = _voids_in_simples(simple.nested, attachment)
+            if inner and simple.crc:
+                raise _Refused(f"the tag {simple.name} holds a CRC-32 that a change inside it would make stale")
+            ranges += inner
+            gone += inner_gone
+    return ranges, gone
+
+
+def _voids_in_tags(parsed: _TagsElement) -> tuple[list[tuple[int, int]], Counter]:
+    """What to void in one Tags element. When every SimpleTag of a Tag goes, the whole Tag does (a Tag keeps at least one).
+    Raises `_Refused` for a CRC-32 that a change would make stale (CRCs are never recomputed), a tag to void with nested
+    tags, and a Tags element left without a Tag."""
+    ranges: list[tuple[int, int]] = []
+    gone: Counter = Counter()
+    whole = 0
+    for tag in parsed.tags:
+        direct = [s for s in tag.simples if tag_is_voided(s.name, s.value, tag.attachment)]
+        if direct and len(direct) == len(tag.simples):
+            gone += _voids_in_simples(tag.simples, tag.attachment)[1]     # (a tag to void that holds nested tags is refused there)
+            ranges.append((tag.offset, tag.length))
+            whole += 1
+            continue
+        inner, inner_gone = _voids_in_simples(tag.simples, tag.attachment)
+        if inner and tag.crc:
+            raise _Refused("a Tag holds a CRC-32 that a change inside it would make stale")
+        ranges += inner
+        gone += inner_gone
+    if ranges and parsed.crc:
+        raise _Refused("a Tags element holds a CRC-32 that a change inside it would make stale")
+    if whole and whole == len(parsed.tags):
+        raise _Refused("every Tag of a Tags element would go: it would be left without a Tag")
+    return ranges, gone
+
+
+def _pread_exact(fd: int, length: int, offset: int) -> bytes | None:
+    """`length` bytes at `offset`, or None if the file ends first or a read fails."""
+    chunks: list[bytes] = []
+    got = 0
+    while got < length:
+        try:
+            chunk = os.pread(fd, min(length - got, _HASH_CHUNK), offset + got)
+        except OSError:
+            return None
+        if not chunk:
+            return None
+        chunks.append(chunk)
+        got += len(chunk)
+    return b"".join(chunks)
+
+
+def _pwrite_all(fd: int, data: bytes, offset: int) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.pwrite(fd, view, offset)
+        offset += written
+        view = view[written:]
+
+
+def _seek_head_tags(fd: int, size: int, segment_start: int, at: int, follow: bool, seen: set[int]) -> list[int]:
+    """The offsets the SeekHead at `at` gives for Tags elements; with `follow`, those of the SeekHeads it points to
+    too (one level)."""
+    if at in seen:
+        return []
+    seen.add(at)
+    element = _element(fd, at)
+    if (element is None or element[0] != _SEEK_HEAD or element[2] is None or element[2] > _MAX_SEEK_HEAD_BYTES
+            or at + element[1] + element[2] > size):
+        raise _Refused(f"the SeekHead at {at} cannot be read")
+    body = _pread_exact(fd, element[2], at + element[1])
+    entries = None if body is None else _seek_entries(body)
+    if entries is None:
+        raise _Refused(f"the SeekHead at {at} is not well formed")
+    found: list[int] = []
+    for seek_id, position in entries:
+        if seek_id == _TAGS_ID_BYTES:
+            found.append(segment_start + position)
+        elif seek_id == _SEEK_HEAD_ID_BYTES and follow:
+            found += _seek_head_tags(fd, size, segment_start, segment_start + position, False, seen)
+    return found
+
+
+_EBML_MAX_SIZE_LENGTH = 0x42F3
+_TOP_LEVEL_IDS = frozenset({_SEEK_HEAD, _INFO, _TRACKS, _CHAPTERS, _ATTACHMENTS, _TAGS, _CUES, _CLUSTER, _VOID})
+
+
+def _check_size_length(fd: int) -> None:
+    """A Void is written with an 8-byte size field: the EBML header must allow that (EBMLMaxSizeLength, 8 when absent)."""
+    head = _element(fd, 0)
+    if head is None or head[0] != _EBML_HEADER or head[2] is None or head[2] > 4096:
+        raise _Refused("the EBML header cannot be read")
+    body = _pread_exact(fd, head[2], head[1])
+    if body is None:
+        raise _Refused("the EBML header cannot be read")
+    longest, pos = 8, 0
+    while pos < len(body):
+        element = _element_at(body[pos:pos + 12])
+        if element is None or element[2] is None or pos + element[1] + element[2] > len(body):
+            raise _Refused("the EBML header is not well formed")
+        if element[0] == _EBML_MAX_SIZE_LENGTH:
+            longest = int.from_bytes(body[pos + element[1]:pos + element[1] + element[2]], "big")
+        pos += element[1] + element[2]
+    if longest != 8:
+        raise _Refused(f"the EBML header allows sizes of {longest} bytes, not 8: a Void needs an 8-byte size field")
+
+
+def _find_tags(fd: int, size: int) -> list[tuple[int, int, int]]:
+    """Every Tags element of the file, `(offset, header length, body size)` in file order: those in the header (before the
+    first Cluster), and those a SeekHead of the header points at, directly or through one more SeekHead (mkvmerge writes
+    Tags after the Clusters). Each must start with the Tags ID, have a known size and fit in the file, none may exceed 16 MiB
+    or overlap another; each must lie inside the Segment and be followed by the end of the Segment or the file, or by a
+    well-formed top-level element (`_TOP_LEVEL_IDS`) that fits: no walk through the Clusters. The EBML header must allow
+    8-byte sizes (`_check_size_length`). Raises `_Refused` otherwise."""
+    _check_size_length(fd)
+    top, extent = _top_level(fd, size), _segment_extent(fd)
+    if top is None or extent is None:
+        raise _Refused("the file is not laid out like a Matroska file")
+    start = extent[0]
+    segment_end = size if extent[2] is None else min(start + extent[2], size)       # an unknown size runs to the end of the file
+    if any(e[0] == _CRC32 for e in top):
+        raise _Refused("the Segment holds a CRC-32 of its own that a change would make stale")
+    offsets = {e[1] for e in top if e[0] == _TAGS}
+    seen: set[int] = set()
+    for head in [e[1] for e in top if e[0] == _SEEK_HEAD]:
+        offsets.update(_seek_head_tags(fd, size, start, head, True, seen))
+    found: list[tuple[int, int, int]] = []
+    for offset in sorted(offsets):
+        element = _element(fd, offset) if 0 <= offset < size else None
+        if element is None or element[0] != _TAGS or element[2] is None or offset + element[1] + element[2] > size:
+            raise _Refused(f"the index points to Tags at {offset}, where there is no Tags element that fits in the file")
+        if element[2] > _MAX_TAGS_BYTES:
+            raise _Refused(f"the Tags element at {offset} is over 16 MiB")
+        end = offset + element[1] + element[2]
+        if offset < start or end > segment_end:
+            raise _Refused(f"the Tags element at {offset} is not inside the Segment")
+        if end != segment_end and end != size:
+            after = _element(fd, end)
+            if (after is None or after[0] not in _TOP_LEVEL_IDS
+                    or (after[2] is None and after[0] != _CLUSTER) or end + after[1] + (after[2] or 0) > segment_end):
+                raise _Refused(f"the Tags element at {offset} is not followed by the end of the Segment or a top-level element")
+        if found and offset < found[-1][0] + found[-1][1] + found[-1][2]:
+            raise _Refused(f"the Tags element at {offset} overlaps another")
+        found.append((offset, element[1], element[2]))
+    if len(found) > _MAX_TAGS_ELEMENTS:
+        raise _Refused(f"more than {_MAX_TAGS_ELEMENTS} Tags elements")
+    return found
+
+
+@dataclass
+class _TagsBlock:
+    offset: int
+    raw: bytes                  # the whole Tags element as it is now
+    expected: bytes             # the same with the Voids applied
+
+
+@dataclass
+class _VoidPlan:
+    blocks: list[_TagsBlock]
+    ranges: list[tuple[int, int]]
+    gone: Counter               # (name, value) of every SimpleTag that goes
+
+
+def _plan_voids(fd: int, size: int, want: Counter) -> _VoidPlan:
+    """The voids for the open file `fd`: every Tags element walked, the rule applied. `want` is what the rule selects in the
+    XML `mkvextract` printed: the walk must select the same (name, value) pairs. Raises `_Refused`."""
+    blocks: list[_TagsBlock] = []
+    ranges: list[tuple[int, int]] = []
+    gone: Counter = Counter()
+    for offset, header, length in _find_tags(fd, size):
+        raw = _pread_exact(fd, header + length, offset)
+        if raw is None:
+            raise _Refused(f"the Tags element at {offset} cannot be read")
+        inner, inner_gone = _voids_in_tags(_read_tags(raw[header:], offset + header))
+        expected = bytearray(raw)
+        for at, span in inner:
+            expected[at - offset:at - offset + span] = void_bytes(span)
+        blocks.append(_TagsBlock(offset, raw, bytes(expected)))
+        ranges += inner
+        gone += inner_gone
+    if gone != want:
+        raise _Refused("the walk of the Tags elements and mkvextract disagree on which tags to void")
+    return _VoidPlan(blocks, sorted(ranges), gone)
+
+
+def _pairs(root: ET.Element) -> Counter:
+    """Every `(name, value)` of the hidden tags `mkvextract` printed (nested ones too)."""
+    return Counter((_tag_name(s), _tag_value(s)) for tag in root.findall("Tag") for s in tag.iter("Simple"))
+
+
+def void_ad_tags(path: Path, *, dry_run: bool = False,
+                 before_write: Callable[[], str | None] | None = None) -> MetadataResult:
+    """Void the hidden tags of the MKV `path` that `tag_is_voided` selects: each such SimpleTag (or, when every SimpleTag of
+    a Tag goes, the whole Tag) is overwritten IN PLACE with an EBML Void of the same length, so the size never changes and no
+    editor runs. SKIP (nothing written) when the file has nothing to void, is a symlink or hard-linked, or when
+    anything about the tag block is not as the walk understands it (`_Refused`: the reason is the detail and the tags are
+    reported as warnings); `dry_run` plans and writes nothing. The order of `strip_metadata_ads`: plan, `before_write`
+    (a string it returns refuses: SKIP), the file opened once for writing, its link count and identity compared with what
+    was read, the bytes to change compared with the plan, the Voids written, fsynced, the times restored, and the result read
+    back through the descriptor: the size, every Tags element byte for byte, and the tags `mkvextract` prints. A read-back
+    that differs is a FAIL that says the write was applied. The caller holds the file's lock. Never raises on a tool failure."""
+    p = str(path)
+    if path.suffix.lower() != ".mkv":
+        return MetadataResult(p, "SKIP", "not an mkv")
+    try:
+        if stat.S_ISLNK(os.lstat(path).st_mode):
+            return MetadataResult(p, "SKIP", "a symlink: left alone (name the file it points to)")
+        st = path.stat()
+    except OSError as exc:
+        return MetadataResult(p, "FAIL", f"cannot stat the file: {exc}")
+    if not stat.S_ISREG(st.st_mode):
+        return MetadataResult(p, "SKIP", "not a regular file")
+    raw = _extract(path, "tags")
+    root = None if raw is None else _parse(raw, "Tags")
+    if root is None:
+        return MetadataResult(p, "SKIP", "mkvextract could not read the tags; left alone")
+    hits = _xml_voids(root)
+    if not hits:
+        return MetadataResult(p, "SKIP", "clean: no hidden tag to void")
+    ident = _identify(path)
+    track_ids = {t["properties"]["uid"]: t["id"] for t in (ident or {}).get("tracks") or []
+                 if isinstance(t.get("id"), int) and isinstance((t.get("properties") or {}).get("uid"), int)}
+    described = [(f"{(simple.findtext('Name') or '').strip()}={_q(_tag_value(simple))}", _scope(tag, track_ids))
+                 for tag, simple in hits]
+    changes = [f"void tag {what} ({scope})" for what, scope in described]
+
+    def done(status: str, detail: str, warnings: list[str] | None = None) -> MetadataResult:
+        return MetadataResult(p, status, detail, changes, True, warnings or [])
+
+    def left(reason: str) -> MetadataResult:
+        return done("SKIP", reason, [f"tag {what} ({scope}): left as it is, it cannot be voided: {reason}"
+                                     for what, scope in described])
+
+    if st.st_nlink > 1:
+        return done("SKIP", _linked(st.st_nlink))
+    try:
+        read_fd = os.open(path, os.O_RDONLY)
+    except OSError as exc:
+        return done("FAIL", f"cannot open the file: {exc}")
+    try:
+        if _identity(os.fstat(read_fd)) != _identity(st):
+            return done("SKIP", "the file changed since it was read, left alone")
+        try:
+            plan = _plan_voids(read_fd, st.st_size, Counter((_tag_name(s), _tag_value(s)) for _, s in hits))
+        except _Refused as exc:
+            return left(str(exc))
+    finally:
+        os.close(read_fd)
+    if dry_run:
+        return done("SKIP", f"dry-run: would void {len(changes)} tag(s)")
+
+    if before_write is not None:
+        refusal = before_write()
+        if refusal:
+            return done("SKIP", refusal)
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except OSError as exc:
+        return done("FAIL", f"cannot open the file for writing: {exc}")
+    try:
+        with hold_termination():
+            return _void_open_file(path, fd, st, plan, _pairs(root), done)
+    finally:
+        os.close(fd)
+
+
+def _roll_back(fd: int, plan: _VoidPlan, why: OSError) -> str:
+    """A write failed: put the original bytes of EVERY planned Tags element back, each in its own try (a failure does not
+    stop the others), fsync whatever happened, and read each element back. No journal: this is the whole of the undo.
+    Returns the FAIL detail, which says whether every element is the original again."""
+    for block in plan.blocks:
+        try:
+            _pwrite_all(fd, block.raw, block.offset)
+        except OSError:
+            pass
+    synced = None
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        synced = exc
+    bad = sum(_pread_exact(fd, len(b.raw), b.offset) != b.raw for b in plan.blocks)
+    if bad:
+        return (f"writing the voids failed ({why}); restoring the original bytes FAILED for {bad} of {len(plan.blocks)} "
+                "block(s): the file may be partly edited")
+    if synced is not None:
+        return (f"writing the voids failed ({why}); restoring the original bytes FAILED: they read back but could not be "
+                f"synced ({synced}): the file may be partly edited")
+    return f"writing the voids failed ({why}); the original tag bytes were put back"
+
+
+def _void_open_file(path: Path, fd: int, st: os.stat_result, plan: _VoidPlan, before: Counter,
+                    done: Callable[..., MetadataResult]) -> MetadataResult:
+    """The write of `void_ad_tags`, on the file `fd` opened for writing: `st` is the state `plan` was made from and `before`
+    the `(name, value)`s `mkvextract` printed then. Called with SIGTERM, SIGINT and SIGHUP held (`hold_termination`)."""
+    # The final gates, in this order, and nothing between the last of them and the first write: the Tags bytes are what was
+    # planned, this descriptor is the file that was read (links, identity), and the path still names it.
+    if any(_pread_exact(fd, len(b.raw), b.offset) != b.raw for b in plan.blocks):
+        return done("SKIP", "the tags changed since they were read, left alone")
+    now = os.fstat(fd)
+    if now.st_nlink > 1:
+        return done("SKIP", _linked(now.st_nlink))
+    if _identity(now) != _identity(st):
+        return done("SKIP", "the file changed since it was read, left alone")
+    if not _names_the_file(path, now):
+        return done("SKIP", "the path no longer names the file that was opened, left alone")
+    problem = None
+    try:
+        for offset, length in plan.ranges:
+            _pwrite_all(fd, void_bytes(length), offset)
+        os.fsync(fd)
+    except OSError as exc:
+        problem = _roll_back(fd, plan, exc)
+    restored = _restore_times(fd, now.st_atime_ns, now.st_mtime_ns)
+
+    def result(status: str, detail: str) -> MetadataResult:
+        res = done(status, detail)
+        res.mtime_restored = restored
+        return res
+
+    if problem:
+        return result("FAIL", problem)
+    applied = "the voids were written, but "
+    if (size := os.fstat(fd).st_size) != now.st_size:
+        return result("FAIL", f"{applied}the file is {size} bytes, it was {now.st_size}")
+    if any(_pread_exact(fd, len(b.expected), b.offset) != b.expected for b in plan.blocks):
+        return result("FAIL", f"{applied}a Tags element is not what was planned")
+    raw = _extract(Path(f"/proc/{os.getpid()}/fd/{fd}"), "tags")
+    root = None if raw is None else _parse(raw, "Tags")
+    if root is None:
+        return result("FAIL", f"{applied}the tags of the file could not be read back")
+    after = _pairs(root)
+    if after != before - plan.gone:
+        return result("FAIL", f"{applied}the tags mkvextract shows are not the ones that were planned")
+    if _xml_voids(root):
+        return result("FAIL", f"{applied}a tag that should be void is still there")
+    if not _names_the_file(path, os.fstat(fd)):
+        return result("FAIL", "the file was replaced while it was edited: the voids went to the file "
+                              "that was checked and the new one at the path was not touched")
+    if not restored:
+        return result("FAIL", f"the voids were written ({plan.gone.total()} tag(s)), but the modification time "
+                              "was not restored: the file looks new to everything that keys on it")
+    return result("FIXED", f"voided {plan.gone.total()} tag(s)")
