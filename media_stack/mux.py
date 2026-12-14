@@ -197,7 +197,7 @@ def _read_tag_elements(path: Path) -> list[ET.Element] | None:
     `mkvextract` or the XML fails."""
     try:
         r = subprocess.run(["mkvextract", str(path), "tags", "-"], capture_output=True, timeout=120)
-        if r.returncode > 1:
+        if r.returncode not in (0, 1):  # 1 = warnings only; a signal gives a negative code
             return None
         root = ET.fromstring(r.stdout) if r.stdout.strip() else None
     except (OSError, subprocess.SubprocessError, ET.ParseError):

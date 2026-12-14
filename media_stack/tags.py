@@ -2,51 +2,57 @@
 
 from __future__ import annotations
 
-import re
+import os
 import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
+
+from media_stack.mux import _TARGET_UIDS, _read_tag_elements, write_tags_file
 
 
 def set_global_tag(path: Path, name: str, value: str) -> bool:
-    """Set `<name>=<value>` as a global tag, preserving the others (mkvpropedit `--tags`
-    replaces the whole block). Failure is non-fatal: idempotency falls back to the state file."""
-    r = subprocess.run(["mkvextract", str(path), "tags", "-"],
-                       capture_output=True, text=True, timeout=60)
-    existing_xml = r.stdout if r.returncode == 0 else ""
+    """Set `<name>=<value>` as a global tag, keeping every other tag as it is. `mkvpropedit
+    --tags global:` replaces every tag without a TrackUID, so those are read back whole (targets
+    and nested tags included) and written again with `name` replaced in the first plain level-50
+    tag (no UID, no TargetType) or in a new one; tags with a TrackUID are left to mkvpropedit.
+    Failure is non-fatal (False): idempotency falls back to the state file."""
+    tags = _read_tag_elements(path)
+    if tags is None:
+        return False
+    kept = [t for t in tags if t.find("Targets/TrackUID") is None]
 
-    # Keep global-target (TargetTypeValue=50 or absent) entries except a prior `name`.
-    rows: list[str] = []
-    if existing_xml.strip():
-        for tag_match in re.finditer(r"<Tag>(.*?)</Tag>", existing_xml, re.DOTALL):
-            tag_body = tag_match.group(1)
-            tt = re.search(r"<TargetTypeValue>(\d+)</TargetTypeValue>", tag_body)
-            if tt and tt.group(1) != "50":
-                continue
-            for sm in re.finditer(r"<Simple>.*?</Simple>", tag_body, re.DOTALL):
-                block = sm.group(0)
-                existing_name = re.search(r"<Name>([^<]+)</Name>", block)
-                if existing_name and existing_name.group(1).upper() == name.upper():
-                    continue
-                rows.append(block)
+    def is_plain_global(tag: ET.Element) -> bool:
+        # ffmpeg prefixes a key with a TargetType ("MOVIE/NAME"), which `probe._has_tag` would miss.
+        level = (tag.findtext("Targets/TargetTypeValue") or "50").strip()
+        return (level == "50" and not (tag.findtext("Targets/TargetType") or "").strip()
+                and not any(tag.find(f"Targets/{u}") is not None for u in _TARGET_UIDS))
 
-    rows.append(
-        "<Simple>\n"
-        f"      <Name>{name}</Name>\n"
-        f"      <String>{value}</String>\n"
-        "    </Simple>"
-    )
-    xml = (
-        '<?xml version="1.0" encoding="UTF-8"?>\n'
-        '<Tags>\n'
-        '  <Tag>\n'
-        '    <Targets><TargetTypeValue>50</TargetTypeValue></Targets>\n'
-        '    ' + "\n    ".join(rows) + "\n"
-        '  </Tag>\n'
-        '</Tags>\n'
-    )
-    xml_path = path.with_suffix(path.suffix + ".tags.xml")
-    xml_path.write_text(xml)
+    plain = [t for t in kept if is_plain_global(t)]
+    for tag in plain:
+        marks = [s for s in tag.findall("Simple") if (s.findtext("Name") or "").casefold() == name.casefold()]
+        for simple in marks:
+            tag.remove(simple)
+        if marks and tag is not plain[0] and tag.find("Simple") is None:
+            kept.remove(tag)  # a Tag needs at least one Simple
+    if plain:
+        target = plain[0]
+    else:
+        target = ET.Element("Tag")
+        ET.SubElement(ET.SubElement(target, "Targets"), "TargetTypeValue").text = "50"
+        kept.append(target)
+    simple = ET.SubElement(target, "Simple")
+    ET.SubElement(simple, "Name").text = name
+    ET.SubElement(simple, "String").text = value
+
     try:
+        fd, tmp = tempfile.mkstemp(suffix=".tags.xml")
+    except OSError:
+        return False
+    os.close(fd)
+    xml_path = Path(tmp)
+    try:
+        write_tags_file(kept, xml_path)
         r = subprocess.run(
             ["mkvpropedit", str(path), "--tags", f"global:{xml_path}"],
             capture_output=True, text=True, timeout=60,
