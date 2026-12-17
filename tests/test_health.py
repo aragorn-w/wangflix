@@ -73,15 +73,18 @@ def test_summary_json_shape_and_no_health_line(tmp_path, capsys):
 
 # ---------------- gluetun egress ----------------
 
-def _gluetun_run(vpn_ip, host_ip, ipinfo=None, ip2=None):
-    """Fake `_run`: gluetun egresses via `vpn_ip`, geo lookups echo it unless given, host egress is `host_ip` (None: fails)."""
+def _gluetun_run(vpn_ip, host_ip, ipinfo=None, ip2=None, ifconfig_fails=False):
+    """Fake `_run`: gluetun egresses via `vpn_ip`, geo lookups echo it unless given, host egress is `host_ip` (None: fails).
+
+    `ifconfig_fails` makes only the in-tunnel ifconfig.co query return nothing.
+    """
     def fake_run(args, **kw):
         if "ps" in args:
             return (0, "gluetun\n", "")
         if args[:3] == ["docker", "exec", "gluetun"]:
             url = args[-1]
             if "ifconfig.co" in url:
-                return (0, f"{vpn_ip}\n", "")
+                return (1, "", "") if ifconfig_fails else (0, f"{vpn_ip}\n", "")
             if "ipinfo.io" in url:
                 return (0, f"{vpn_ip}\n" if ipinfo is None else ipinfo, "")
             if "ip2location" in url:
@@ -111,8 +114,20 @@ def _gluetun_run(vpn_ip, host_ip, ipinfo=None, ip2=None):
     (_gluetun_run("146.70.226.218", "8.8.8.8", "\n", '{"country_code": "CH"}'),
      [("OK", "gluetun-egress ip=146.70.226.218 country=Switzerland", ""),
       ("OK", "vpn-country=Switzerland", "")], "Switzerland", True),
+    # ifconfig.co blips alone: the ip2location answer (already fetched) supplies the egress IP.
+    (_gluetun_run("", "8.8.8.8", "CH\n",
+                  '{"ip": "146.70.226.218", "country_code": "CH"}', ifconfig_fails=True),
+     [("OK", "gluetun-egress ip=146.70.226.218 country=Switzerland", "")], "Switzerland", False),
+    # ifconfig.co fails and ip2location has no ip: still a FAIL.
+    (_gluetun_run("", "8.8.8.8", "CH\n", '{"country_code": "CH"}', ifconfig_fails=True),
+     [("FAIL", "gluetun-egress", "could not query VPN IP via exec gluetun")], ANY, False),
+    # ifconfig.co fails and ip2location "ip" is not an address: no fallback, still a FAIL.
+    (_gluetun_run("", "8.8.8.8", "CH\n",
+                  '{"ip": {"error": "unavailable"}, "country_code": "CH"}', ifconfig_fails=True),
+     [("FAIL", "gluetun-egress", "could not query VPN IP via exec gluetun")], ANY, False),
 ], ids=["not-running-fails", "ok", "leak-fails", "no-host-ip-warns",
-        "single-geo-source-still-verifies-country"])
+        "single-geo-source-still-verifies-country", "ifconfig-blip-falls-back-to-ip2location",
+        "ifconfig-and-ip2location-both-empty-fails", "ip2location-non-ip-value-fails"])
 def test_probe_gluetun(tmp_path, fake, expected, country, then_vpn_country):
     hc = _hc(tmp_path)
     with patch.object(health, "_run", side_effect=fake):

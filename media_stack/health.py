@@ -6,6 +6,7 @@ prints. Exit: 0 all pass, 1 any fail, 2 warn-only.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -205,9 +206,17 @@ class HealthCheck:
         ipinfo_iso = exec_wget("https://ipinfo.io/country").replace("\r", "").replace("\n", "").strip()
         ip2_raw = exec_wget("https://api.ip2location.io")
         try:
-            ip2_iso = (json.loads(ip2_raw).get("country_code", "") if ip2_raw else "").strip()
+            ip2 = json.loads(ip2_raw) if ip2_raw else {}
+            ip2_iso = ip2.get("country_code", "").strip()
         except Exception:
-            ip2_iso = ""
+            ip2, ip2_iso = {}, ""
+        # ifconfig.co can blip alone while the tunnel is fine; ip2location echoes the same egress IP.
+        if not vpn_ip and isinstance(ip2.get("ip"), str):
+            try:
+                ipaddress.ip_address(ip2["ip"].strip())
+                vpn_ip = ip2["ip"].strip()
+            except ValueError:
+                pass
 
         try:
             state, value = vpn_country.consensus(ipinfo_iso, ip2_iso)
