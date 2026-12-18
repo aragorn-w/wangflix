@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Assign profileId=1 (English) to any Bazarr movie/series with profileId=None.
 
-Bazarr's movie/serie_default_enabled only auto-assigns items added AFTER the flag was set; older
-ones stay invisible to subtitle search. This is the backstop.
+Bazarr's default-profile setting (movie/serie_default_enabled) is deliberately off because of a Bazarr
+bug, so every new import arrives with profileId=None and is invisible to subtitle search until this
+script assigns the profile.
 """
 from __future__ import annotations
 import os
@@ -11,8 +12,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from media_stack.locking import acquire_singleton_lock  # noqa: E402
 from media_stack.paths import (  # noqa: E402
-    BAZARR_URL, MEDIA_STACK_ROOT, load_env_file,
+    BAZARR_URL, MEDIA_STACK_ROOT, VAR_RUN, ensure_var_dirs, load_env_file,
 )
 from media_stack.clients.bazarr import (  # noqa: E402
     BazarrClient, apikey_from_container,
@@ -23,9 +25,21 @@ from media_stack.clients.bazarr import (  # noqa: E402
 _ENV = {**load_env_file(MEDIA_STACK_ROOT / ".env"), **os.environ}
 BAZARR = _ENV.get("BAZARR_URL") or BAZARR_URL
 PROFILE_ID = int(_ENV.get("BAZARR_DEFAULT_PROFILE_ID") or "1")  # 1 = "English"
+LOCK_FILE = VAR_RUN / "bazarr-profile-audit.lock"
 
 
 def main() -> int:
+    # A slow run (a bulk import, 30 s per assignment) must not overlap the next 5-minute run. Stay
+    # silent when the lock is held so the cron log stays quiet.
+    ensure_var_dirs()
+    lock_fp = acquire_singleton_lock(LOCK_FILE)
+    if lock_fp is None:
+        return 0
+    with lock_fp:  # closing the file drops the flock, so it is held for the whole audit
+        return _audit()
+
+
+def _audit() -> int:
     key = apikey_from_container()
     if not key:
         raise SystemExit("apikey not found in bazarr config.yaml")

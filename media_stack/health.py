@@ -593,7 +593,7 @@ class HealthCheck:
         else:
             self.warn("bazarr-profile-coverage",
                       f"{um} movies + {us} series have profileId=None "
-                      "(bazarr-profile-audit cron fixes these every 15 min)")
+                      "(bazarr-profile-audit cron fixes these every 5 min)")
 
         expected_raw = self.env.get("BAZARR_DEFAULT_PROFILE_ID", "")
         bazarr_expected = expected_raw if expected_raw != "" else "1"

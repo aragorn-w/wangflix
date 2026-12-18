@@ -892,7 +892,7 @@ def test_the_classifier_registry_covers_every_function_that_reads_a_track_name()
         ("media_stack/mux.py", "read_track_tags"), ("media_stack/mux.py", "_simple_signature"),   # tag names
         ("media_stack/mux.py", "plan_from_identify"),      # copies the name along
         ("warm-subtitle-cache.py", "select_targets"),      # Jellyfin item fields
-        ("search-missing.py", "search_movies"), ("bazarr-profile-audit.py", "main"), ("unaired-guard.py", "main"),
+        ("search-missing.py", "search_movies"), ("bazarr-profile-audit.py", "_audit"), ("unaired-guard.py", "main"),
         # media_stack/metaads.py itself handles names as data
         *[("media_stack/metaads.py", n) for n in (
             "plan_metadata_cleanup", "_tracks_view", "_verify", "_edit_command", "_stream")],

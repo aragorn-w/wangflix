@@ -50,11 +50,11 @@ PATH=$HOME/media-stack/.venv/bin:/usr/local/bin:/usr/bin:/bin:$HOME/.local/bin
 # is plenty.  Same log as the sweep, same stdout-to-/dev/null redirect (see the sweep above).
 0 7 * * * nice -n19 ionice -c3 python3 $HOME/media-stack/consolidate-subs.py --strip-metadata-recent --days 3 > /dev/null 2>> $HOME/media-stack/var/log/consolidate-subs.log
 
-# Bazarr profile audit, every 15 minutes: fixes profileId=None items added without a default profile.
+# Bazarr profile audit, every 5 minutes: fixes profileId=None items added without a default profile.
 # It is frequent because a new import arrives with profileId=None and gets no subtitle search until this
 # runs.  It only lists movies and series, and touches Bazarr (assign the profile, trigger the search)
 # only when something is unprofiled.
-*/15 * * * * $HOME/media-stack/bazarr-profile-audit.py >> $HOME/media-stack/var/log/bazarr-profile-audit.log 2>&1
+*/5 * * * * $HOME/media-stack/bazarr-profile-audit.py >> $HOME/media-stack/var/log/bazarr-profile-audit.log 2>&1
 
 # Daily movie de-dup: a Radarr upgrade-import leaves the replaced (pipeline-renamed) file
 # behind.  Auto-resolves the SAFE case (Radarr tracks the keeper: leftover moves to the
