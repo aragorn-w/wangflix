@@ -86,11 +86,11 @@ The main jobs; the versioned snapshot `ops/cron.d/media-stack.crontab` is the fu
 | every minute | `nuke_stalled.py`: reaps stalled qBit/Arr torrents |
 | `0 *` | `healthcheck.sh`: hourly aggregate health probe |
 | every 2 minutes | `ops/remount-media-disks.sh`: remounts a media disk that dropped off the bus (fstab-driven; Telegram only if it stays down 10 minutes) |
+| every 15 minutes | `bazarr-profile-audit.py`: assigns the English profile to new imports left at `profileId=None` and triggers Bazarr's subtitle search; touches Bazarr only when it finds one |
 | `20 *` / `52 *` | `sub-fallback.py` (ASR fallback for files with no English subtitle) / `sub-fallback.py --dub` (transcribes the English dub of dual-audio files) |
 | `05:00` daily | `consolidate-subs.py --scan`: full library sweep |
 | `07:00` daily | `consolidate-subs.py --strip-metadata-recent --days 3`: strips release-group and site text from the headers of new `.mkv` imports under `MEDIA_ROOT` (container title, track names and hidden tags such as COMMENT or HANDLER_NAME, voided in place without changing the file size; attachments and chapters are never edited), behind the playback gate |
 | `01:10` daily | `warm-subtitle-cache.py`: pre-extracts embedded subtitles into Jellyfin's cache, behind the playback gate |
-| `04:30` daily | `bazarr-profile-audit.py`: fixes silent `profileId=None` items |
 | `04:00` daily | `nightly-upgrade.sh`: host package updates |
 | `12:15` daily | `shield-check.py`: report-only NVIDIA Shield configuration drift check |
 | Sundays `03:00` | weekly prune (docker image prune + aptitude autoclean + journal vacuum) |
