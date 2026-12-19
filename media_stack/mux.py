@@ -118,8 +118,8 @@ def remux(
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return False, "mkvmerge timeout"
-    # mkvmerge: 0=ok, 1=warnings (output is still valid), 2=hard error
-    if r.returncode > 1:
+    # mkvmerge: 0=ok, 1=warnings (output is still valid), 2=hard error; a signal is negative
+    if r.returncode not in (0, 1):
         msg = (r.stderr or r.stdout or "").strip().splitlines()[-1] \
             if (r.stderr or r.stdout) else ""
         return False, msg[:300]
@@ -133,7 +133,7 @@ def mkvmerge_remux_simple(src: Path, dst: Path) -> None:
     cmd = ["mkvmerge", "--quiet", "--output", str(dst), str(src)]
     timeout = remux_timeout_s(src.stat().st_size)
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    if r.returncode > 1:  # 1 = warnings-only, output still valid
+    if r.returncode not in (0, 1):  # 1 = warnings-only, output still valid; a signal is negative
         tail = (r.stderr or r.stdout or "").strip().splitlines()[-1:] or [""]
         raise RuntimeError(f"mkvmerge remux failed: {tail[0][:200]}")
     if not dst.exists() or dst.stat().st_size < 100_000:
@@ -152,7 +152,7 @@ def add_dub_subtitle(src: Path, dst: Path, srt: Path) -> tuple[bool, str]:
                            timeout=remux_timeout_s(src.stat().st_size))
     except subprocess.TimeoutExpired:
         return False, "mkvmerge timeout"
-    if r.returncode > 1:  # 1 = warnings-only, output still valid
+    if r.returncode not in (0, 1):  # 1 = warnings-only, output still valid; a signal is negative
         tail = (r.stderr or r.stdout or "").strip().splitlines()[-1:] or [""]
         return False, tail[0][:300]
     if not dst.exists() or dst.stat().st_size < 1_000_000:
@@ -177,7 +177,7 @@ def identify(path: Path) -> dict | None:
     global tags); None on any failure."""
     try:
         r = subprocess.run(["mkvmerge", "-J", str(path)], capture_output=True, text=True, timeout=120)
-        if r.returncode > 1:  # 1 = warnings-only, the JSON is still valid
+        if r.returncode not in (0, 1):  # 1 = warnings-only, the JSON is still valid; a signal is negative
             return None
         data = json.loads(r.stdout)
     except Exception:
@@ -275,7 +275,7 @@ def extract_webvtt(src: Path, track_id: int, dst: Path) -> bool:
                            capture_output=True, timeout=remux_timeout_s(src.stat().st_size))
     except (OSError, subprocess.SubprocessError):
         return False
-    return r.returncode <= 1 and dst.is_file() and dst.stat().st_size > 0
+    return r.returncode in (0, 1) and dst.is_file() and dst.stat().st_size > 0
 
 
 class SubtitleReplacement(NamedTuple):
@@ -373,7 +373,7 @@ def replace_subtitle_tracks(src: Path, dst: Path, tracks: list[TrackPlan]) -> tu
                              timeout=remux_timeout_s(src.stat().st_size))
     except subprocess.TimeoutExpired:
         return False, "mkvmerge timeout"
-    if res.returncode > 1:  # 1 = warnings-only, output still valid
+    if res.returncode not in (0, 1):  # 1 = warnings-only, output still valid; a signal is negative
         tail = (res.stderr or res.stdout or "").strip().splitlines()[-1:] or [""]
         return False, tail[0][:300]
     if not dst.exists() or dst.stat().st_size < 1_000_000:

@@ -84,6 +84,13 @@ def sweep_orphans(root: Path, dry_run: bool = False) -> dict:
     return _sweep_orphans(root, script_basename=Path(__file__).name, dry_run=dry_run)
 
 
+def _tmp_output(path: Path) -> Path:
+    """The remux temp output beside `path`: `.<name>.consol.<pid>.tmp.mkv`. It is a dotfile because
+    Jellyfin ignores dotfiles, so a remux that runs for minutes is never indexed as a second item;
+    `TMP_MKV_RE` still matches it by suffix."""
+    return path.with_name(f".{path.name}.consol.{os.getpid()}.tmp.mkv")
+
+
 def _log_sweep_result(res: dict, dry: bool) -> None:
     prefix = "SWEEP-DRY" if dry else "SWEEP"
     for path, pid in res["deleted_files"]:
@@ -1004,7 +1011,7 @@ def _cleanup_no_main_english_impl(
             "forced": bool(disp.get("forced")),
         }
 
-    out = path.with_suffix(path.suffix + f".consol.{os.getpid()}.tmp.mkv")
+    out = _tmp_output(path)
     out.unlink(missing_ok=True)
     ok, detail = remux(
         path, out, keep_video_idx, keep_audio_idx, None, None,
@@ -1257,7 +1264,7 @@ def _add_late_dub(path: Path, path_str: str, dry_run: bool, info: dict | None,
         return {"path": path_str, "status": "SKIP",
                 "detail": f"dry-run: would add dub subtitle ({sidecars[0].name})"}
     workdir = Path(tempfile.mkdtemp(prefix=f"consolsub_{os.getpid()}_", dir=path.parent))
-    out = path.with_suffix(path.suffix + f".consol.{os.getpid()}.tmp.mkv")
+    out = _tmp_output(path)
     try:
         got = None
         for sc_path in sidecars:
@@ -2220,7 +2227,7 @@ def _process_locked(path: Path, path_str: str, dry_run: bool = False) -> dict:
                                 log=lambda reason: log(f"{reason}: {path}"))
         final_srt = synced_srt if sync_ok else chosen_srt
 
-        out = path.with_suffix(path.suffix + f".consol.{os.getpid()}.tmp.mkv")
+        out = _tmp_output(path)
         out.unlink(missing_ok=True)
         if upgrade is not None:
             # ffsubsync ran since the gate probed: remux only if unchanged.
@@ -2549,7 +2556,7 @@ def _strip_ads_locked(path: Path, path_str: str, dry_run: bool = False) -> dict:
         return result("SKIP", "clean: no text subtitle track")
 
     workdir = Path(tempfile.mkdtemp(prefix=f"stripads_{os.getpid()}_"))
-    out = path.with_suffix(path.suffix + f".consol.{os.getpid()}.tmp.mkv")
+    out = _tmp_output(path)
     key = str(path.resolve())
     wrote: dict = {}        # the state entry the swap hook put there, and the one it replaced
     try:

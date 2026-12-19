@@ -14,6 +14,7 @@ import pytest
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from media_stack.config import TMP_MKV_RE
 from tests._scripts import load_script
 
 cs = load_script("consolidate-subs.py", "consolidate_subs_orch")
@@ -569,3 +570,15 @@ def test_full_pass_logs_why_ffsubsync_failed(tmp_path, capsys, monkeypatch):
                                    sync={"side_effect": failing_sync})
     assert result["status"] == "FIXED"
     assert f"ffsubsync failed: rc=1: no speech found: {media}" in capsys.readouterr().out
+
+
+def test_the_remux_temp_output_is_a_hidden_sibling_the_sweep_still_recognizes(tmp_path):
+    """Jellyfin ignores dotfiles, so a long remux is never indexed as a second item; every matcher
+    that finds the temp output by its `.consol.<pid>.tmp.mkv` suffix keeps working."""
+    media = tmp_path / "Movie (2024).mkv"
+    out = cs._tmp_output(media)
+    assert out == tmp_path / f".Movie (2024).mkv.consol.{os.getpid()}.tmp.mkv"
+    assert out.name.startswith(".") and out.parent == media.parent
+    m = TMP_MKV_RE.search(out.name)
+    assert m is not None and int(m.group(1)) == os.getpid()
+    assert cs._tmp_output(tmp_path / "Show") == tmp_path / f".Show.consol.{os.getpid()}.tmp.mkv"

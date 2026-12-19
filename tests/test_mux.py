@@ -542,3 +542,29 @@ def test_both_remux_paths_use_the_shared_timeout(tmp_path):
         mkvmerge_remux_simple(src, dst)
         remux(src, dst, [0], [1], None, None)
     assert seen == [remux_timeout_s(30 * 10**9)] * 2 == [3200, 3200]
+
+
+def _simple_remux_ok(src, dst):
+    try:
+        mkvmerge_remux_simple(src, dst)
+    except RuntimeError:
+        return False
+    return True
+
+
+@pytest.mark.parametrize("call", [
+    lambda src, dst: remux(src, dst, [0], [1], None, None)[0],
+    lambda src, dst: add_dub_subtitle(src, dst, dst.parent / "dub.srt")[0],
+    lambda src, dst: replace_subtitle_tracks(src, dst, [TrackPlan(0, "subtitle", True, False, SubtitleReplacement(
+        dst.parent / "c.srt", "eng", None, True, False))])[0],
+    _simple_remux_ok,
+    lambda src, dst: identify(src) is not None,
+    lambda src, dst: extract_webvtt(src, 3, dst),
+], ids=["remux", "add_dub_subtitle", "replace_subtitle_tracks", "mkvmerge_remux_simple", "identify", "extract_webvtt"])
+def test_a_signal_killed_mkvtoolnix_process_is_never_a_success(files, call):
+    """subprocess reports a signal death as a negative returncode (-9 for SIGKILL): the output may be
+    truncated (here `dst` is a full-size file, so only the returncode can tell), never a success."""
+    src, dst = files
+    killed = MagicMock(returncode=-9, stdout='{"tracks": []}', stderr="")
+    with patch("media_stack.mux.subprocess.run", return_value=killed):
+        assert call(src, dst) is False

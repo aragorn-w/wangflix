@@ -23,10 +23,12 @@ def test_pid_is_running_script(pid, script, expected):
     assert pid_is_running_script(pid, script) is expected
 
 
+@pytest.mark.parametrize("name", ["foo.consol.99999999.tmp.mkv", ".foo.mkv.consol.99999999.tmp.mkv"],
+                         ids=["plain", "hidden"])
 @pytest.mark.parametrize("dry_run", [False, True], ids=["deletes", "dry-run-keeps-the-file"])
-def test_sweep_dead_pid_tmp_file_is_flagged_and_deleted_unless_dry_run(tmp_path, dry_run):
-    # File pattern: foo.consol.<PID>.tmp.mkv
-    bad = tmp_path / "foo.consol.99999999.tmp.mkv"
+def test_sweep_dead_pid_tmp_file_is_flagged_and_deleted_unless_dry_run(tmp_path, dry_run, name):
+    # File pattern: [.]foo.consol.<PID>.tmp.mkv (the pipeline writes it as a dotfile)
+    bad = tmp_path / name
     bad.write_bytes(b"X")
     res = sweep_orphans(tmp_path, script_basename="anything", dry_run=dry_run)
     assert len(res["deleted_files"]) == 1
