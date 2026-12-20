@@ -698,7 +698,7 @@ wheels = [
 
 [[package]]
 name = "knowit"
-version = "0.8.1"
+version = "0.8.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "babelfish" },
@@ -707,9 +707,9 @@ dependencies = [
     { name = "pyyaml" },
     { name = "trakit" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/19/21/0bbfe9daaa20fd24db972d85ec56b52c4d539d0a39794d3035fc57432d4a/knowit-0.8.1.tar.gz", hash = "sha256:39657780296cf647ab5bbedf420822d8900b6c66853f5417d5978690a7eb24b3", size = 424262, upload-time = "2026-12-17T21:23:17.719Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ea/47/b29f1fe936f15991041fbc5b62527ece37163b22e260566b6074b78f256a/knowit-0.8.2.tar.gz", hash = "sha256:1a4032e6d966b7c06799158f5daa732794aaaee9d7283c06e6375ec5fb128707", size = 425985, upload-time = "2026-12-19T14:17:21.314Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/00/20/d570893d7ce5cbfeb1673a8ad053915493f34f3cf0b785a86a17a7c1c700/knowit-0.8.1-py3-none-any.whl", hash = "sha256:7251e408f6978ff4eeae9b5a95c08df685c86bd463a8104a97f897ff8cb7ada5", size = 62386, upload-time = "2026-12-17T21:23:16.586Z" },
+    { url = "https://files.pythonhosted.org/packages/14/90/13dd09e27b002b9a2a7f4a1e548b593edb746f7eaffb631881af7fb0d5fe/knowit-0.8.2-py3-none-any.whl", hash = "sha256:6815026cf3043e484b4e62c03d57cc117bc4f71ef1388eed4f82cbebf64465e3", size = 62479, upload-time = "2026-12-19T14:17:20.118Z" },
 ]
 
 [[package]]
@@ -1444,11 +1444,11 @@ wheels = [
 
 [[package]]
 name = "soupsieve"
-version = "4.1.5"
+version = "4.1.6"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/6a/1a/6be7f2948e3451db491bda7a8aaa4838d93c41953a3bc450ddba343b2038/soupsieve-4.1.5.tar.gz", hash = "sha256:ecf116ecab8a6e45683751760e7b0808a830695ee0323ccb297bb25cb2f40646", size = 193121, upload-time = "2026-12-12T18:35:43.733Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/57/81/cca525e61310a48ce0e1e52e91e6decd9dbdf3c2c349ff650a97fb401378/soupsieve-4.1.6.tar.gz", hash = "sha256:7bf8e1f92ffd3fffa5ed6e6bea5522ffebb7ea54e1d50e53552f3f5973bd6290", size = 206795, upload-time = "2026-12-19T16:47:36.533Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c5/3b/91a60d8304276888a5f4cbf0430de9d8fe68e5ac15e0721f858d368c4011/soupsieve-4.1.5-py3-none-any.whl", hash = "sha256:dc826c879da19a5f4bac5bc326dbf02972eaae9fb63da33737ffa176112e073e", size = 62697, upload-time = "2026-12-12T18:35:42.488Z" },
+    { url = "https://files.pythonhosted.org/packages/68/61/738a07f9d9db838bb0b81d3c99f3e0c812cbff141863174fcd6d5dea5517/soupsieve-4.1.6-py3-none-any.whl", hash = "sha256:85558f511c7d71e6695637939f3ff5997d54100abeca44df0d02903fe9368808", size = 66010, upload-time = "2026-12-19T16:47:35.489Z" },
 ]
 
 [[package]]
