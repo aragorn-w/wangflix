@@ -62,7 +62,7 @@ fi
 is_applicable() {
   case "$1" in
     realtek-fix.service)
-      ip -o link show 2>/dev/null | grep -qw enp6s0f1
+      ip -o link show 2>/dev/null | grep -w enp6s0f1 >/dev/null
       ;;
     *)
       return 0
