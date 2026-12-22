@@ -1,4 +1,4 @@
-# AGENTS.md: Media Stack (DVR)
+# AGENTS.md: WangFlix media stack (DVR)
 
 Canonical agent guidance. Home-server policy is in `$HOME/.claude/CLAUDE.md` (maintainer host only; generated, so `chezmoi edit --apply` it). `$HOME/CLAUDE.md` is retired and intentionally empty; do not delete it.
 

@@ -5,7 +5,7 @@
 # before runtime.
 
 [project]
-name = "wangflix"
+name = "WangFlix"
 version = "0"
 description = "Self-hosted Linux DVR + media normalization pipeline"
 requires-python = ">=3.14"
