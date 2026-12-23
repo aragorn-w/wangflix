@@ -14,7 +14,7 @@ nvidia-smi  # NVIDIA GPU visible?
 ## Core Mandates
 
 - **VPN:** Gluetun (ProtonVPN WireGuard) locked to **Switzerland** (`VPN_COUNTRY` in `.env` is authoritative).
-- **Media rules:** Radarr/Sonarr block AV1 and 12-bit HEVC; Tdarr/Bazarr English only. Keep Radarr/Sonarr **hardlinks** ENABLED and Docker DNS forced to 8.8.8.8/Cloudflare.
+- **Media rules:** Radarr/Sonarr block AV1 and 12-bit HEVC; Bazarr English only. Keep Radarr/Sonarr **hardlinks** ENABLED and Docker DNS forced to 8.8.8.8/Cloudflare.
 - **Host-side API calls** use `MEDIA_LAN_IP` (`.env`, default `10.0.0.10`), not `localhost` (Gluetun resets loopback); shell sources `lib/paths.sh`, Python imports `media_stack.paths`.
 - **Perimeter:** UFW must stay OFF (locks out SSH); the box listens only on Tailscale + its LAN subnet (`FIREWALL_OUTBOUND_SUBNETS`); no public exposure.
 - **Python:** ONE uv-managed environment, `.venv` in the repo root (Python 3.14, pinned by `uv.lock`; deps and dev tools in `pyproject.toml`), runs everything: cron, `consolidate-watch.service` and the shell entry points put `.venv/bin` first on `PATH`, so `python3`, `ffsubsync` and `subliminal` resolve into it. Add a dependency with `uv add <pkg>`, update with `uv lock --upgrade && uv sync` (the nightly job does this and pushes `uv.lock` only when the tests pass). Never `pip install` into system Python for this stack; `healthcheck.sh` (`python-env`) FAILs when it runs outside the venv or the venv differs from `uv.lock`.
@@ -22,7 +22,7 @@ nvidia-smi  # NVIDIA GPU visible?
 
 ## Services
 
-Ports and auth: `docker-compose.yml`; audit with `docker compose ps --format json | jq '.[] | {Service,Publishers}'`. Keys live in `.env`; Bazarr's: `docker exec bazarr cat /config/config/config.yaml`. Prowlarr, Flaresolverr, Tdarr: no auth, Tailnet/LAN only. No torrent peer-listen host publish, by design: do not re-add static `54321`.
+Ports and auth: `docker-compose.yml`; audit with `docker compose ps --format json | jq '.[] | {Service,Publishers}'`. Keys live in `.env`; Bazarr's: `docker exec bazarr cat /config/config/config.yaml`. Prowlarr, Flaresolverr: no auth, Tailnet/LAN only. No torrent peer-listen host publish, by design: do not re-add static `54321`.
 
 ## Repo Layout
 

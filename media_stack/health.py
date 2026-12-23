@@ -24,9 +24,9 @@ COMPOSE = "docker-compose.yml"
 
 REQUIRED_SVCS = [
     "gluetun", "jellyfin", "sonarr", "radarr", "bazarr", "prowlarr",
-    "jellyseerr", "qbittorrent", "unpackerr", "flaresolverr", "tdarr",
+    "jellyseerr", "qbittorrent", "unpackerr", "flaresolverr",
 ]
-OPTIONAL_SVCS = ["tdarr-node", "watchtower"]
+OPTIONAL_SVCS = ["watchtower"]
 
 # .env keys beyond what media_stack.paths resolves. Process env wins over .env with "is set"
 # (not "is non-empty") semantics.

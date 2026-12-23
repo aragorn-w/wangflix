@@ -172,54 +172,6 @@ services:
     restart: unless-stopped
     networks:
     - internal-media
-  tdarr:
-    container_name: tdarr
-    image: ghcr.io/haveagitgat/tdarr:latest
-    restart: unless-stopped
-    ports:
-    - 8265:8265
-    - 8266:8266
-    environment:
-    - PUID=${PUID:-1000}
-    - PGID=${PGID:-1000}
-    - TZ=${TZ:-UTC}
-    - serverIP=0.0.0.0
-    - disableAnalytics=true
-    volumes:
-    - ${MEDIA_STACK_ROOT:-$HOME/media-stack}/config/tdarr:/app/server
-    - ${MEDIA_STACK_ROOT:-$HOME/media-stack}/config/tdarr_configs:/app/configs
-    - ${MEDIA_ROOT:-${MEDIA_STACK_ROOT:-$HOME/media-stack}/data/media}:/media
-    networks:
-    - internal-media
-  tdarr-node:
-    container_name: tdarr-node
-    image: ghcr.io/haveagitgat/tdarr_node:latest
-    restart: unless-stopped
-    environment:
-    - PUID=${PUID:-1000}
-    - PGID=${PGID:-1000}
-    - TZ=${TZ:-UTC}
-    - nodeID=Balls3-NVIDIA
-    - serverIP=tdarr
-    - serverPort=8266
-    - disableAnalytics=true
-    volumes:
-    - ${MEDIA_STACK_ROOT:-$HOME/media-stack}/config/tdarr_node:/app/configs
-    - ${MEDIA_ROOT:-${MEDIA_STACK_ROOT:-$HOME/media-stack}/data/media}:/media
-    - /tmp:/temp
-    runtime: nvidia
-    deploy:
-      resources:
-        reservations:
-          devices:
-          - driver: nvidia
-            count: 1
-            capabilities:
-            - gpu
-    depends_on:
-    - tdarr
-    networks:
-    - internal-media
   jellyfin:
     container_name: jellyfin
     image: jellyfin/jellyfin:latest
