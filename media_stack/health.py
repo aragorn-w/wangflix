@@ -282,6 +282,20 @@ class HealthCheck:
         self._verdict(status == "200", f"api:{name} reachable", f"api:{name}",
                       f"{url}/api/v3/system/status returned {status}")
 
+    def probe_arr_indexers(self, name: str, url: str, key_var: str) -> None:
+        key = self.env.get(key_var, "")
+        if not key:
+            return
+        entries = ArrClient(url, key).health()
+        if entries is None:
+            return  # probe_arr already reports reachability
+        # "LongTerm" is the Arr's own cut: indexers failing for more than 6 hours.
+        down = [e for e in entries if e.get("source") == "IndexerLongTermStatusCheck"]
+        if not down:
+            self.ok(f"indexers:{name}")
+        for e in down:
+            self.warn(f"indexers:{name}", str(e.get("message", "")))
+
     def probe_arr_hardlinks(self, name: str, url: str, key_var: str) -> None:
         key = self.env.get(key_var, "")
         if not key:
@@ -741,6 +755,8 @@ class HealthCheck:
         self.probe_containers()
         self.probe_arr("sonarr", paths.SONARR_URL, "SONARR_API_KEY")
         self.probe_arr("radarr", paths.RADARR_URL, "RADARR_API_KEY")
+        self.probe_arr_indexers("sonarr", paths.SONARR_URL, "SONARR_API_KEY")
+        self.probe_arr_indexers("radarr", paths.RADARR_URL, "RADARR_API_KEY")
         self.probe_arr_hardlinks("sonarr", paths.SONARR_URL, "SONARR_API_KEY")
         self.probe_arr_hardlinks("radarr", paths.RADARR_URL, "RADARR_API_KEY")
         self.probe_arr_format_scores("sonarr", paths.SONARR_URL, "SONARR_API_KEY")

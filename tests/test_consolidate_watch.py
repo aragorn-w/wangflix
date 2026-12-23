@@ -4,9 +4,11 @@ Up to 3 trailing lang/forced/sdh/generated/dub tags are peeled off the stem; a v
 remaining stem wins, but only if `find_sidecar_subs` (or `find_dub_sidecars`) would give it the sidecar.
 """
 
+import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -87,3 +89,15 @@ def test_the_watchers_choice_agrees_with_find_sidecar_subs(tmp_path, sidecar, vi
         assert chosen == [best]
     else:
         assert chosen == []
+
+
+def test_watcher_start_deletes_only_day_old_debounce_markers(tmp_path):
+    line = re.search(r'^find "\$STATE_DEBOUNCE_DIR".*$', SCRIPT.read_text(), re.M)
+    assert line, "debounce marker cleanup not found in consolidate-watch.sh"
+    old, fresh = tmp_path / "old", tmp_path / "fresh"
+    old.touch()
+    fresh.touch()
+    os.utime(old, (time.time() - 2 * 86400,) * 2)
+    subprocess.run(["bash", "-c", line.group(0)], env={**os.environ, "STATE_DEBOUNCE_DIR": str(tmp_path)},
+                   check=True, timeout=30)
+    assert not old.exists() and fresh.exists()

@@ -61,3 +61,9 @@ def test_ensure_var_dirs_raises_on_failure(tmp_path, monkeypatch, capsys):
     err = capsys.readouterr().err
     assert "cannot create" in err
     assert "4 of 4" in str(ei.value) or "4" in str(ei.value)
+
+
+def test_the_suite_never_points_at_the_checkouts_var_dirs():
+    repo = Path(__file__).resolve().parent.parent
+    for d in (p.VAR_DIR, p.VAR_LOG, p.VAR_RUN, p.VAR_STATE, p.VAR_REVIEWS, p.VAR_QUARANTINE_SUBTITLES):
+        assert not d.is_relative_to(repo), d

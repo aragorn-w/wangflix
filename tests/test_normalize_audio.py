@@ -664,3 +664,11 @@ def test_a_locked_file_is_skipped_with_the_message_on_stderr_and_exit_0(tmp_path
     assert r.returncode == 0
     assert "locked by other pipeline" in r.stderr.strip().splitlines()[-1]
     assert "locked by other pipeline" not in r.stdout
+
+
+def test_walk_videos_skips_hidden_directories_below_the_root_only(tmp_path):
+    root = tmp_path / ".hidden" / "library"
+    for rel in ("Show/a.mkv", ".dupe-recycle/x/b.mkv", ".normalize-tmp/c.mkv"):
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_bytes(b"x")
+    assert list(na.walk_videos(root)) == [root / "Show" / "a.mkv"]

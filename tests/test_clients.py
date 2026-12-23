@@ -71,6 +71,7 @@ _LIST_CALLS = [
     ("series", (), "http://sonarr:8989", None),
     ("episodes", (29,), "http://sonarr:8989", {"seriesId": 29}),
     ("episode_files", (29,), "http://sonarr:8989", {"seriesId": 29}),
+    ("health", (), "http://sonarr:8989", None),
 ]
 _list_calls = pytest.mark.parametrize("method, args, base, params", _LIST_CALLS,
                                       ids=[c[0] for c in _LIST_CALLS])
@@ -81,6 +82,7 @@ _LIST_PAYLOADS = {
     "movies": [{"id": 1, "path": "/movies/A (2020)", "movieFile": {"relativePath": "A.mkv"}}],
     "series": [{"id": 29, "path": "/tv/Rick and Morty", "title": "Rick and Morty"}],
     "episodes": [{"seasonNumber": 9, "episodeNumber": 1, "hasFile": True, "episodeFileId": 3846}],
+    "health": [{"source": "IndexerLongTermStatusCheck", "type": "warning", "message": "m"}],
     "episode_files": [{"id": 3846, "relativePath": "Season 9/E01 WEBDL-1080p.mkv"}],
 }
 

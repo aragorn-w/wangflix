@@ -66,6 +66,8 @@ ignore = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+# A full run otherwise leaves about 2 GB of test media in the system temp dir, and pytest keeps three runs.
+tmp_path_retention_policy = "none"
 # A leaked file or response (e.g. an unclosed lock file) fails the suite instead of passing quietly.
 filterwarnings = [
     "error::ResourceWarning",

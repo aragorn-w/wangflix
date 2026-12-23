@@ -339,7 +339,7 @@ def _process_file_inner_locked(src: Path, path_str: str, dry_run: bool) -> dict:
 def walk_videos(root: Path):
     for p in sorted(root.rglob("*")):
         if p.is_file() and p.suffix.lower() in VIDEO_EXTS:
-            if any(part == ".normalize-tmp" for part in p.parts):
+            if any(part.startswith(".") for part in p.relative_to(root).parts[:-1]):
                 continue
             if p.name.lower().endswith(".tmp.mkv"):
                 continue

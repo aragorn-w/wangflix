@@ -2890,9 +2890,9 @@ def recent_mkvs(root: Path, days: float, now: float | None = None) -> list[Selec
 
 
 def walk(root: Path):
-    # Prune `.normalize-tmp`: its scratch renders were treated as media and got lock files.
+    # Prune hidden directories: scratch renders and recycled originals are not media and must get no lock files.
     for r, dirs, files in os.walk(root):
-        dirs[:] = [d for d in dirs if d != NORMALIZE_TMP_DIR]
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
         for f in files:
             fl = f.lower()
             if not fl.endswith((".mkv", ".mp4")):

@@ -13,6 +13,7 @@ LOG="$VAR_LOG/consolidate-watch.log"
 COOLDOWN=15
 STATE_DEBOUNCE_DIR="$VAR_RUN/consolidate-watch-debounce"
 mkdir -p "$STATE_DEBOUNCE_DIR"
+find "$STATE_DEBOUNCE_DIR" -type f -mmin +1440 -delete 2>/dev/null || true  # markers matter for 60 s only
 
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"; }
 

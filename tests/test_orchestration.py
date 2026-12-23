@@ -582,3 +582,10 @@ def test_the_remux_temp_output_is_a_hidden_sibling_the_sweep_still_recognizes(tm
     m = TMP_MKV_RE.search(out.name)
     assert m is not None and int(m.group(1)) == os.getpid()
     assert cs._tmp_output(tmp_path / "Show") == tmp_path / f".Show.consol.{os.getpid()}.tmp.mkv"
+
+
+def test_scan_walk_skips_hidden_directories(tmp_path):
+    for rel in ("Show/a.mkv", ".dupe-recycle/x/b.mkv", ".normalize-tmp/c.mkv"):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_bytes(b"x")
+    assert list(cs.walk(tmp_path)) == [tmp_path / "Show" / "a.mkv"]

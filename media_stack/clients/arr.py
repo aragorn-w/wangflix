@@ -204,6 +204,9 @@ class ArrClient:
             return None
         return data
 
+    def health(self) -> list[dict] | None:
+        return self._get_list("/api/v3/health")
+
     def movies(self) -> list[dict] | None:
         return self._get_list("/api/v3/movie")
 

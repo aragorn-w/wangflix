@@ -208,6 +208,32 @@ def test_arr_policy_probe(tmp_path, probe, client_method, val, state, frag):
     assert frag in hc.results[0][1] + hc.results[0][2]
 
 
+_LONG_TERM = {"source": "IndexerLongTermStatusCheck", "message": "Indexers unavailable: A, B"}
+_SHORT_TERM = {"source": "IndexerStatusCheck", "message": "Indexers unavailable: C"}
+
+
+@pytest.mark.parametrize("entries, expected", [
+    ([_SHORT_TERM, _LONG_TERM], [("WARN", "indexers:sonarr", "Indexers unavailable: A, B")]),
+    ([_SHORT_TERM], [("OK", "indexers:sonarr", "")]),
+    ([], [("OK", "indexers:sonarr", "")]),
+    (None, []),
+], ids=["long-term-warns", "short-term-only-is-ok", "no-entries-is-ok", "request-failed-is-silent"])
+def test_probe_arr_indexers(tmp_path, entries, expected):
+    hc = _hc(tmp_path)
+    hc.env = {"SONARR_API_KEY": "k"}
+    client = MagicMock()
+    client.health.return_value = entries
+    with patch.object(health, "ArrClient", return_value=client):
+        hc.probe_arr_indexers("sonarr", "http://x", "SONARR_API_KEY")
+    assert hc.results == expected
+
+
+def test_probe_arr_indexers_without_a_key_is_silent(tmp_path):
+    hc = _hc(tmp_path)
+    hc.probe_arr_indexers("sonarr", "http://x", "SONARR_API_KEY")
+    assert hc.results == []
+
+
 def test_probe_format_scores_violations_fail_json(tmp_path):
     hc = _hc(tmp_path)
     hc.env = {"RADARR_API_KEY": "k"}
