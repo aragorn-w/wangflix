@@ -2,7 +2,7 @@
 
 Bash helpers that are `source`d from other scripts, never executed standalone.
 
-- **`paths.sh`**: host-identity loader (mirror of `media_stack/paths.py`): `MEDIA_STACK_ROOT`, `MEDIA_LAN_IP`, Calibre, PUID/PGID/TZ, service URLs and the `var/` tree (`VAR_LOG`, `VAR_RUN`, `VAR_STATE`, `VAR_REVIEWS`) from `.env` with defaults.
+- **`paths.sh`**: host-identity loader (mirror of `media_stack/paths.py`): `MEDIA_STACK_ROOT`, `MEDIA_LAN_IP`, PUID/PGID/TZ, service URLs and the `var/` tree (`VAR_LOG`, `VAR_RUN`, `VAR_STATE`, `VAR_REVIEWS`) from `.env` with defaults.
 
 ## Rules
 

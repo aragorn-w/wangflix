@@ -8,7 +8,7 @@
 # Snapshot which keys the caller owns in the process env BEFORE auto-deriving MEDIA_STACK_ROOT,
 # or the derived value would look caller-owned and block its own .env override.
 _paths_env_owned="|"
-for _k in MEDIA_STACK_ROOT MEDIA_ROOT MEDIA_LAN_IP CALIBRE_LIBRARY \
+for _k in MEDIA_STACK_ROOT MEDIA_ROOT MEDIA_LAN_IP \
           SONARR_URL RADARR_URL QBIT_URL BAZARR_URL \
           VAR_DIR VAR_LOG VAR_RUN VAR_STATE VAR_REVIEWS \
           PUID PGID TZ ALLOW_PUBLIC_IFACE; do
@@ -32,7 +32,7 @@ if [[ -r "$_env_file" ]]; then
     _v="${_v%\"}"; _v="${_v#\"}"
     _v="${_v%\'}"; _v="${_v#\'}"
     case "$_k" in
-      MEDIA_STACK_ROOT|MEDIA_ROOT|MEDIA_LAN_IP|CALIBRE_LIBRARY|\
+      MEDIA_STACK_ROOT|MEDIA_ROOT|MEDIA_LAN_IP|\
       SONARR_URL|RADARR_URL|QBIT_URL|BAZARR_URL|\
       VAR_DIR|VAR_LOG|VAR_RUN|VAR_STATE|VAR_REVIEWS|\
       PUID|PGID|TZ|ALLOW_PUBLIC_IFACE)
@@ -49,7 +49,6 @@ unset _env_file _k _v _paths_env_owned
 : "${MEDIA_STACK_ROOT:=$HOME/media-stack}"
 : "${MEDIA_ROOT:=${MEDIA_STACK_ROOT}/data/media}"
 : "${MEDIA_LAN_IP:=10.0.0.10}"
-: "${CALIBRE_LIBRARY:=/srv/calibre/library}"
 : "${PUID:=1000}"
 : "${PGID:=1000}"
 : "${TZ:=UTC}"
@@ -67,7 +66,7 @@ unset _env_file _k _v _paths_env_owned
 : "${VAR_STATE:=${VAR_DIR}/state}"
 : "${VAR_REVIEWS:=${VAR_DIR}/reviews}"
 
-export MEDIA_STACK_ROOT MEDIA_ROOT MEDIA_LAN_IP CALIBRE_LIBRARY
+export MEDIA_STACK_ROOT MEDIA_ROOT MEDIA_LAN_IP
 export PUID PGID TZ
 export SONARR_URL RADARR_URL QBIT_URL BAZARR_URL
 export VAR_DIR VAR_LOG VAR_RUN VAR_STATE VAR_REVIEWS

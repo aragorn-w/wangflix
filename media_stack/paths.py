@@ -39,7 +39,6 @@ def _get(key: str, default: str) -> str:
 MEDIA_STACK_ROOT: Path = Path(_get("MEDIA_STACK_ROOT", str(_HERE)))
 MEDIA_ROOT: Path = Path(_get("MEDIA_ROOT", str(MEDIA_STACK_ROOT / "data" / "media")))
 MEDIA_LAN_IP: str = _get("MEDIA_LAN_IP", "10.0.0.10")
-CALIBRE_LIBRARY: Path = Path(_get("CALIBRE_LIBRARY", "/srv/calibre/library"))
 
 PUID: int = int(_get("PUID", "1000"))
 PGID: int = int(_get("PGID", "1000"))
@@ -63,7 +62,7 @@ VAR_QUARANTINE_SUBTITLES: Path = Path(_get(
 
 
 __all__ = [
-    "MEDIA_STACK_ROOT", "MEDIA_ROOT", "MEDIA_LAN_IP", "CALIBRE_LIBRARY",
+    "MEDIA_STACK_ROOT", "MEDIA_ROOT", "MEDIA_LAN_IP",
     "PUID", "PGID", "TZ",
     "SONARR_URL", "RADARR_URL", "QBIT_URL", "BAZARR_URL",
     "VAR_DIR", "VAR_LOG", "VAR_RUN", "VAR_STATE", "VAR_REVIEWS",

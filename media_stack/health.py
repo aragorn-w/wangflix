@@ -24,7 +24,7 @@ COMPOSE = "docker-compose.yml"
 
 REQUIRED_SVCS = [
     "gluetun", "jellyfin", "sonarr", "radarr", "bazarr", "prowlarr",
-    "jellyseerr", "qbittorrent", "unpackerr", "flaresolverr", "tdarr", "kavita",
+    "jellyseerr", "qbittorrent", "unpackerr", "flaresolverr", "tdarr",
 ]
 OPTIONAL_SVCS = ["tdarr-node", "watchtower"]
 

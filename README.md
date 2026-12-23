@@ -56,7 +56,6 @@ End-to-end path from a fresh Ubuntu 22.04 box to a running stack. Each step is i
 
 - `MEDIA_STACK_ROOT` if the repo isn't at `$HOME/media-stack`.
 - `MEDIA_LAN_IP` to your host's LAN IP. It builds the host-side service URLs (`SONARR_URL`, `RADARR_URL`, ...) and is the target for healthcheck API probes. It does NOT scope the docker port bindings: this stack publishes admin ports on all interfaces by design (Tailscale + Tailnet Lock + no public interface). If your host has a public interface, narrow the compose `ports:` lines manually or front the services with a proxy.
-- `CALIBRE_LIBRARY` to your Calibre library if Kavita is enabled.
 - `JELLYFIN_PUBLISHED_URL` to your Tailscale MagicDNS / LAN name.
 - `PUID`/`PGID` if your non-root user isn't UID 1000.
 

@@ -260,22 +260,6 @@ services:
     volumes:
     - ${MEDIA_STACK_ROOT:-$HOME/media-stack}/config/jellyseerr:/app/config
   # readarr: removed (upstream abandoned); config remains at ./config/readarr.
-  kavita:
-    image: lscr.io/linuxserver/kavita:latest
-    container_name: kavita
-    environment:
-    - PUID=${PUID:-1000}
-    - PGID=${PGID:-1000}
-    - TZ=${TZ:-UTC}
-    volumes:
-    - ./config/kavita:/config
-    - ${CALIBRE_LIBRARY:-/srv/calibre/library}:/books
-    restart: unless-stopped
-    # Direct publish, not via gluetun: a mapping on gluetun would point host:5000 at its empty namespace.
-    ports:
-    - 5000:5000
-    networks:
-    - internal-media
 networks:
   internal-media:
     driver: bridge
