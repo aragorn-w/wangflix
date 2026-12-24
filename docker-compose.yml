@@ -1,6 +1,6 @@
 services:
   gluetun:
-    image: qmcgaw/gluetun
+    image: ${GLUETUN_IMAGE:-qmcgaw/gluetun}
     container_name: gluetun
     labels:
     - com.centurylinklabs.watchtower.enable=false
